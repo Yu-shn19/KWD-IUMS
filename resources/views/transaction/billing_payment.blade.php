@@ -1639,8 +1639,9 @@
                     currentBilling = Math.max(0, currentBilling - Math.abs(currentArrears));
                     currentArrears = 0;
                 }
-                // Credit / zero ledger balance: there is no amount in arrears.
-                if ((parseFloat(currentBalanceValue) || 0) <= 0.009) {
+                // New collection with a zero balance shows no arrears.
+                // An OR # search keeps the amounts recorded on that receipt.
+                if (!useOrForBreakdownLookup && (parseFloat(currentBalanceValue) || 0) <= 0.009) {
                     currentArrears = 0;
                     prioYears = 0;
                 }
@@ -1694,7 +1695,8 @@
                 }
                 setNumberFieldValue(document.getElementById('fieldCurrentBill'), payment.current_billing ?? 0);
                 setNumberFieldValue(document.getElementById('fieldArrearsCurrent'), payment.current_mr ?? 0);
-                const creditBalance = (parseFloat(currentBalanceValue) || 0) <= 0.009;
+                const showRecordedOrBreakdown = useOrForBreakdownLookup === true;
+                const creditBalance = !showRecordedOrBreakdown && (parseFloat(currentBalanceValue) || 0) <= 0.009;
                 setNumberFieldValue(document.getElementById('fieldArrearsPrevious'), creditBalance ? 0 : (payment.prio_years ?? 0));
                 const arrearsField = document.getElementById('fieldPenalty');
                 if (arrearsField) {

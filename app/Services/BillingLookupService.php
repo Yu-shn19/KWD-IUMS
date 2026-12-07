@@ -770,8 +770,10 @@ class BillingLookupService
             2
         );
 
-        // Credit or zero ledger balance: nothing is in arrears.
-        if ($accountData['current_balance'] <= 0.009) {
+        // New collection with a zero balance shows no arrears.
+        // An OR # search keeps the amounts recorded on that payment.
+        $isOrLookup = $state->orNumberInput !== '' && $state->orLookupPayment;
+        if (!$isOrLookup && $accountData['current_balance'] <= 0.009) {
             $billingData['current_arrears'] = 0.0;
             $billingData['arrears'] = 0.0;
             $billingData['prio_years'] = 0.0;
@@ -974,7 +976,7 @@ class BillingLookupService
                     $penalty
                 );
             }
-            if ($ledgerBalance !== null) {
+            if ($ledgerBalance !== null && !$skipPaidSubtract) {
                 [$currentBill, $currentMeterRental, $prioYears, $currentArrears, $penalty, $meterRentalArrears] =
                     $this->reconcileLookupBreakdownToBalance(
                         $currentBill,
@@ -986,6 +988,15 @@ class BillingLookupService
                         $ledgerBalance
                     );
             }
+        }
+
+        if ($skipPaidSubtract) {
+            $currentBill = round((float) ($state->orLookupPayment->current_billing ?? 0), 2);
+            $currentMeterRental = round((float) ($state->orLookupPayment->current_mr ?? 0), 2);
+            $prioYears = round((float) ($state->orLookupPayment->prio_years ?? 0), 2);
+            $currentArrears = round((float) ($state->orLookupPayment->current_arrears ?? 0), 2);
+            $penalty = round((float) ($state->orLookupPayment->current_penalty ?? 0), 2);
+            $meterRentalArrears = round((float) ($state->orLookupPayment->mr_arrears ?? 0), 2);
         }
 
         return [
