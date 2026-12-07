@@ -1694,7 +1694,9 @@ class BillMonthDetailsService
                     $overlay = $this->reconcileOverlayToBalance($overlay, $s->currentBalance);
                 }
 
-                if (round((float) $s->currentBalance, 2) <= 0.009) {
+                // New collection with a zero balance shows no arrears.
+                // An explicit OR lookup keeps the amounts recorded on that payment.
+                if (!$hasExplicitOrPaidBreakdown && round((float) $s->currentBalance, 2) <= 0.009) {
                     $overlay['current_arrears'] = 0.0;
                     $overlay['prio_years'] = 0.0;
                 }
