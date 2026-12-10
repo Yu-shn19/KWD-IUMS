@@ -1790,7 +1790,7 @@ const ReadAndBill = ({ onBack, onViewRoutes }) => {
           customer.rateCode ?? customer.rate_code ?? null
         )
       : 0;
-    const totalBillAfterSc = Math.max(0, receiptBilling.totalBill - seniorCitizenDiscount);
+    const totalBillAfterSc = parseFloat((receiptBilling.totalBill - seniorCitizenDiscount).toFixed(2));
     const surcharge = parseFloat((receiptBilling.surchargeBase * 0.10).toFixed(2));
     const totalWithSurcharge = totalBillAfterSc + surcharge;
 
@@ -1965,7 +1965,7 @@ const ReadAndBill = ({ onBack, onViewRoutes }) => {
       <div class="sep"></div>
 
       <div class="row">Meter Reader : ${receiptData.meterReader}</div>
-      <div class="row">${receiptData.readAtManila || ''}</div>
+      <div class="row">A.R Date : ${receiptData.readAtManila || '—'}</div>
       <div class="account">${receiptData.accountNumber}</div>
 
       <div class="barcode" style="margin-top:12px;">

@@ -452,7 +452,7 @@ export default function RetrieveZone({ onBack, userData }) {
               item.rate_code ?? item.rateCode ?? null
             )
           : 0;
-    const totalBillAfterSc = Math.max(0, receiptBilling.totalBill - seniorCitizenDiscount);
+    const totalBillAfterSc = parseFloat((receiptBilling.totalBill - seniorCitizenDiscount).toFixed(2));
     const totalWithSurchargeNum = totalBillAfterSc + surchargeNum;
     const readerName = userData?.name || userData?.full_name || userData?.username || 'Unknown Reader';
     const readAt =
@@ -678,7 +678,7 @@ export default function RetrieveZone({ onBack, userData }) {
       <div class="sep"></div>
 
       <div class="row">Meter Reader : ${rd.meterReader}</div>
-      <div class="row">${rd.readAtManila || ''}</div>
+      <div class="row">A.R Date : ${rd.readAtManila || '—'}</div>
       <div class="account">${rd.accountNumber}</div>
     </div>
   </body>

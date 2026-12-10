@@ -1,7 +1,7 @@
 export const API_CONFIG = {
   // Local / IP test server (HTTP)
   development: {
-    baseURL: 'http://192.168.1.9:8000/api',
+    baseURL: 'http://192.168.254.106:8000/api',
     timeout: 20000,
   },
 
@@ -9,8 +9,7 @@ export const API_CONFIG = {
   production: {
     baseURL: 'https://kiblawanwaterdistrict.cloud/api',
     timeout: 45000,
-  },
-
+  }, 
   // Local php artisan serve
   artisan: {
     baseURL: 'http://192.168.1.6:8000/api',

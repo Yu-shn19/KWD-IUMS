@@ -523,9 +523,7 @@ export default function Receipt({ onBack, data }) {
         )}
 
         <Text style={[styles.meta, { marginTop: 10 }]}>Reader: {receiptData.meterReader}</Text>
-        {!!receiptData.readAtManila && (
-          <Text style={[styles.meta, { textAlign: 'center', marginTop: 2 }]}>{receiptData.readAtManila}</Text>
-        )}
+        <Text style={[styles.meta, { marginTop: 2 }]}>A.R Date: {receiptData.readAtManila || '—'}</Text>
         <Text style={[styles.meta, { textAlign: 'center', marginTop: 6 }]}>{receiptData.accountNumber}</Text>
       </View>
 

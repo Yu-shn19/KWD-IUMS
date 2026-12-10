@@ -799,8 +799,21 @@ class MeterReadingController extends Controller
             // Refresh schedule breakdown from live DM components (keep PY / Penalty / MR / Arrears).
             $consumerIds = $schedules->pluck(mr_col('consumer_zone_id'))->filter()->map(fn ($id) => (int) $id)->unique()->values()->all();
             $footerBalances = ConsumerLedgerController::computeAccountLedgerFooterBalancesBulk($consumerIds);
-            $dmByConsumer = app(LedgerDmComponentsService::class)->computeForConsumers($consumerIds);
             $dmService = app(LedgerDmComponentsService::class);
+            $dmByConsumer = $dmService->computeForConsumers($consumerIds);
+            $scheduleIdsByConsumer = [];
+            foreach ($schedules as $scheduleRow) {
+                $rowCid = (int) ($scheduleRow->consumer_zone_id ?? 0);
+                if ($rowCid <= 0) {
+                    continue;
+                }
+                $scheduleIdsByConsumer[$rowCid][] = (int) $scheduleRow->getKey();
+            }
+            $peeledByConsumer = $dmService->peelPostedCycleForConsumers(
+                $dmByConsumer,
+                $billMonth,
+                $scheduleIdsByConsumer
+            );
 
             foreach ($schedules as $schedule) {
                 $cid = (int) ($schedule->consumer_zone_id ?? 0);
@@ -814,12 +827,15 @@ class MeterReadingController extends Controller
                     'others' => (float) ($schedule->meter_rental_arrears ?? 0),
                     'prio_years' => (float) ($schedule->prior_years ?? 0),
                 ];
+                $peeled = $peeledByConsumer[$cid] ?? null;
                 $reconciled = $dmService->reconcileOutstandingToLedgerBalance(
-                    (float) ($dm['current_arrears'] ?? 0),
-                    (float) ($dm['penalty'] ?? 0),
-                    (float) ($dm['others'] ?? 0),
-                    (float) ($dm['prio_years'] ?? 0),
-                    $ledgerBalance
+                    (float) ($peeled['current_arrears'] ?? $dm['current_arrears'] ?? 0),
+                    (float) ($peeled['penalty'] ?? $dm['penalty'] ?? 0),
+                    (float) ($peeled['others'] ?? $dm['others'] ?? 0),
+                    (float) ($peeled['prio_years'] ?? $dm['prio_years'] ?? 0),
+                    $ledgerBalance,
+                    (float) ($peeled['current_bill'] ?? 0),
+                    (float) ($peeled['current_meter_rental'] ?? 0)
                 );
                 $total = round(
                     (float) $reconciled['current_arrears']
