@@ -275,9 +275,12 @@ class BillingProcessController extends Controller
         $consumerIds = $consumers->pluck(mr_col('id'))->filter()->map(fn ($id) => (int) $id)->unique()->values()->all();
         $dmService = app(LedgerDmComponentsService::class);
         $dmComponentsByConsumer = $dmService->computeForConsumers($consumerIds);
+        $peeledByConsumer = $dmService->peelPostedCycleForConsumers($dmComponentsByConsumer, $billMonthYmd);
         $footerBalances = ConsumerLedgerController::computeAccountLedgerFooterBalancesBulk($consumerIds);
 
         foreach ($consumers as $consumer) {
+            $cid = (int) $consumer->id;
+            $peeled = $peeledByConsumer[$cid] ?? null;
             $data[] = $this->buildOnePrepareMeterReadingRow(
                 $consumer,
                 $effectiveZone,
@@ -286,14 +289,21 @@ class BillingProcessController extends Controller
                 $dueDate,
                 $disconnectionDate,
                 $sedr++,
-                $dmComponentsByConsumer[(int) $consumer->id] ?? [
+                $peeled ? [
+                    'current_arrears' => $peeled['current_arrears'],
+                    'penalty' => $peeled['penalty'],
+                    'others' => $peeled['others'],
+                    'prio_years' => $peeled['prio_years'],
+                ] : ($dmComponentsByConsumer[$cid] ?? [
                     'current_arrears' => 0.0,
                     'penalty' => 0.0,
                     'others' => 0.0,
                     'prio_years' => 0.0,
-                ],
-                (float) ($footerBalances[(int) $consumer->id] ?? 0),
-                $dmService
+                ]),
+                (float) ($footerBalances[$cid] ?? 0),
+                $dmService,
+                (float) ($peeled['current_bill'] ?? 0),
+                (float) ($peeled['current_meter_rental'] ?? 0)
             );
         }
 
@@ -314,7 +324,9 @@ class BillingProcessController extends Controller
         int $sedr,
         array $components,
         float $ledgerBalance,
-        LedgerDmComponentsService $dmService
+        LedgerDmComponentsService $dmService,
+        float $postedCycleBill = 0.0,
+        float $postedCycleWmc = 0.0
     ): array {
         $accountNoVal = $consumer->account_no ?? '';
         $previousReading = $this->getPreviousReading($accountNoVal);
@@ -327,8 +339,8 @@ class BillingProcessController extends Controller
             (float) $components['others'],
             (float) $components['prio_years'],
             $ledgerBalance,
-            $currentBill,
-            $wmc
+            $postedCycleBill,
+            $postedCycleWmc
         );
 
         $arrears = (float) $reconciled['current_arrears'];
@@ -347,7 +359,7 @@ class BillingProcessController extends Controller
         if ($currentBill <= 0.009 && $arrears < -0.009) {
             $total = round($total + $arrears, 2);
         }
-        if ($currentBill <= 0.009 && abs($total - $ledgerBalance) > 0.02) {
+        if ($currentBill <= 0.009 && $postedCycleBill <= 0.009 && $postedCycleWmc <= 0.009 && abs($total - $ledgerBalance) > 0.02) {
             $total = round($ledgerBalance, 2);
         }
 

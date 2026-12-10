@@ -316,10 +316,28 @@ class MeterReadingApiController extends Controller
         // Live ledger + DM breakdown so mobile receipt keeps PY / Arrears / Penalty / MR.
         $footerBalances = collect();
         $dmByConsumer = [];
+        $peeledByConsumer = [];
         if ($schedules->isNotEmpty()) {
             $consumerIdsForBalance = $schedules->pluck('consumer_zone_id')->filter()->map(fn ($id) => (int) $id)->unique()->values()->all();
             $footerBalances = ConsumerLedgerController::computeAccountLedgerFooterBalancesBulk($consumerIdsForBalance);
             $dmByConsumer = app(LedgerDmComponentsService::class)->computeForConsumers($consumerIdsForBalance);
+            $scheduleIdsByConsumer = [];
+            foreach ($schedules as $scheduleRow) {
+                $rowCid = (int) ($scheduleRow->consumer_zone_id ?? 0);
+                if ($rowCid <= 0) {
+                    continue;
+                }
+                $scheduleIdsByConsumer[$rowCid][] = (int) $scheduleRow->id;
+            }
+            $cycleBillMonth = $billMonthNormalized
+                ?: ($schedules->first()?->bill_month
+                    ? Carbon::parse($schedules->first()->bill_month)->format('Y-m-d')
+                    : '');
+            $peeledByConsumer = app(LedgerDmComponentsService::class)->peelPostedCycleForConsumers(
+                $dmByConsumer,
+                (string) $cycleBillMonth,
+                $scheduleIdsByConsumer
+            );
         }
 
         return response()->json([
@@ -338,7 +356,8 @@ class MeterReadingApiController extends Controller
                 $downloadedByAccount,
                 $rateCodes,
                 $footerBalances,
-                $dmByConsumer
+                $dmByConsumer,
+                $peeledByConsumer
             ) {
                 $accountKey = strtolower(trim((string) ($schedule->account_number ?? '')));
                 $scheduleBillYm = $schedule->bill_month
@@ -408,30 +427,27 @@ class MeterReadingApiController extends Controller
                 $cid = (int) ($schedule->consumer_zone_id ?? 0);
                 $ledgerBalance = round((float) ($footerBalances[$cid] ?? 0), 2);
                 $dm = $dmByConsumer[$cid] ?? null;
+                $peeled = $peeledByConsumer[$cid] ?? null;
                 $looksCollapsed = $priorYears <= 0.009
                     && $meterRentalArrears <= 0.009
                     && $arrears > 0.01;
-                $currentBillAmt = 0.0;
-                $currentMrAmt = 0.0;
-                if ($downloaded) {
-                    $currentBillAmt = round((float) ($downloaded->current_billing ?? 0), 2);
-                    $currentMrAmt = round((float) ($downloaded->current_meter_rental ?? 0), 2);
-                }
-                if ($currentBillAmt <= 0.009) {
-                    $currentBillAmt = round((float) ($schedule->current_billing ?? 0), 2);
-                }
-                if ($dm || $looksCollapsed) {
-                    $srcArrears = (float) ($dm['current_arrears'] ?? $arrears);
-                    $srcPenalty = (float) ($dm['penalty'] ?? $penalty);
-                    $srcOthers = (float) ($dm['others'] ?? $meterRentalArrears);
-                    $srcPrior = (float) ($dm['prio_years'] ?? $priorYears);
-                    // Current Bill / Current MR print on their own lines — peel out of carry.
-                    if ($currentBillAmt > 0.009) {
-                        $srcArrears = round($srcArrears - min($srcArrears, $currentBillAmt), 2);
-                    }
-                    if ($currentMrAmt > 0.009) {
-                        $srcOthers = round($srcOthers - min($srcOthers, $currentMrAmt), 2);
-                    }
+                if (is_array($peeled) || is_array($dm) || $looksCollapsed) {
+                    // This month's posted bill stays off Arrears / MR Arrears. The receipt
+                    // prints it as Current Bill and Water Maintenance.
+                    $srcArrears = is_array($peeled)
+                        ? (float) $peeled['current_arrears']
+                        : (is_array($dm) ? (float) ($dm['current_arrears'] ?? $arrears) : $arrears);
+                    $srcPenalty = is_array($peeled)
+                        ? (float) $peeled['penalty']
+                        : (is_array($dm) ? (float) ($dm['penalty'] ?? $penalty) : $penalty);
+                    $srcOthers = is_array($peeled)
+                        ? (float) $peeled['others']
+                        : (is_array($dm) ? (float) ($dm['others'] ?? $meterRentalArrears) : $meterRentalArrears);
+                    $srcPrior = is_array($peeled)
+                        ? (float) $peeled['prio_years']
+                        : (is_array($dm) ? (float) ($dm['prio_years'] ?? $priorYears) : $priorYears);
+                    $currentBillAmt = is_array($peeled) ? round((float) $peeled['current_bill'], 2) : 0.0;
+                    $currentMrAmt = is_array($peeled) ? round((float) $peeled['current_meter_rental'], 2) : 0.0;
                     $reconciled = app(LedgerDmComponentsService::class)->reconcileOutstandingToLedgerBalance(
                         $srcArrears,
                         $srcPenalty,

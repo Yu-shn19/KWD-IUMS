@@ -687,10 +687,8 @@ function buildEscPosReceipt(receipt, options = {}) {
 	const readAtLine =
 		receipt.readAtManila ||
 		formatManilaDateTime(receipt.read_at || receipt.readAt) ||
-		null;
-	if (readAtLine) {
-		push(readAtLine);
-	}
+		'—';
+	push(formatField('A.R Date', readAtLine, 9));
 	push(''); // Add spacing before QR code
 	
 	// Add QR code ESC/POS commands (centered)

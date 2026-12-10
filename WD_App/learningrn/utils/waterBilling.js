@@ -303,8 +303,9 @@ export function calculateSeniorCitizenDiscount(
 }
 
 /**
- * Receipt breakdown when ledger arrears is negative (advance/credit).
- * Matches web PRE-DUE rule: show advance in Arrears (negative), subtract from Current Bill only.
+ * Receipt breakdown. An advance (negative arrears) stays on the Arrears line
+ * and is not subtracted from Current Bill or Water Maintenance.
+ * TOTAL BILL = TOTAL CURRENT + arrears (and other charges), and may be zero or negative.
  * scheduleCharges: prior_years, penalty, meter_rental_arrears from meter_reading_schedules.
  */
 export function getScheduleReceiptCharges(source = {}) {
@@ -331,17 +332,15 @@ export function applyAdvanceToReceiptBilling(
 ) {
   const raw = parseFloat(rawArrears ?? 0);
   const safeRaw = Number.isFinite(raw) ? raw : 0;
-  const advance = safeRaw < 0 ? Math.abs(safeRaw) : 0;
-  const positiveArrears = safeRaw > 0 ? safeRaw : 0;
   const billOnly = Math.max(0, parseFloat(currentBillOnly) || 0);
   const maintenance = Math.max(0, parseFloat(meterMaintenanceCharge) || 0);
   const othersNum = Math.max(0, parseFloat(others) || 0);
   const { priorYears, currentPenalty, mrArrears } = getScheduleReceiptCharges(scheduleSource);
 
-  const currentBillAfterAdvance = round2(Math.max(0, billOnly - advance));
-  const totalCurrent = round2(currentBillAfterAdvance + maintenance);
+  const currentBillAfterAdvance = round2(billOnly);
+  const totalCurrent = round2(billOnly + maintenance);
   const totalBill = round2(
-    totalCurrent + positiveArrears + priorYears + currentPenalty + mrArrears + othersNum
+    totalCurrent + safeRaw + priorYears + currentPenalty + mrArrears + othersNum
   );
 
   return {

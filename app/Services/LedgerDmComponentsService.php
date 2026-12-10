@@ -158,66 +158,12 @@ class LedgerDmComponentsService
             return $dmByConsumer;
         }
 
-        $latestDmIdByConsumer = ConsumerLedger::query()
-            ->whereIn(mr_col('consumer_zone_id'), $consumerZoneIds)
-            ->whereRaw("UPPER(TRIM(trans)) = 'DM'");
-        ConsumerLedgerController::applyVisibleLedgerScope($latestDmIdByConsumer);
-        $latestDmIdByConsumer = $latestDmIdByConsumer
-            ->selectRaw('consumer_zone_id, MAX(id) as max_id')
-            ->groupBy(mr_col('consumer_zone_id'))
-            ->pluck('max_id', 'consumer_zone_id')
-            ->all();
-        $normalizedDmIds = [];
-        foreach ($latestDmIdByConsumer as $cid => $maxId) {
-            $normalizedDmIds[(int) $cid] = (int) $maxId;
-        }
-        $latestDmIdByConsumer = $normalizedDmIds;
-
-        $dmCutoffByConsumer = [];
-        if ($latestDmIdByConsumer !== []) {
-            $dmRows = ConsumerLedger::query()
-                ->whereIn(mr_col('id'), array_values($latestDmIdByConsumer))
-                ->get(['id', 'consumer_zone_id', 'txtime', 'date', 'created_at']);
-            foreach ($dmRows as $dmRow) {
-                $cutoff = $dmRow->txtime ?? $dmRow->date ?? $dmRow->created_at;
-                if ($cutoff) {
-                    $dmCutoffByConsumer[(int) $dmRow->consumer_zone_id] = Carbon::parse($cutoff);
-                }
-            }
-        }
+        $dmContext = $this->latestDmContext($consumerZoneIds);
+        $latestDmIdByConsumer = $dmContext['ids'];
+        $dmCutoffByConsumer = $dmContext['cutoffs'];
 
         $billingCarryByConsumer = [];
-        $billingQuery = ConsumerLedger::query()
-            ->whereIn(mr_col('consumer_zone_id'), $consumerZoneIds)
-            ->whereRaw("UPPER(TRIM(trans)) = 'BILLING'");
-        ConsumerLedgerController::applyVisibleLedgerScope($billingQuery);
-        if ($latestDmIdByConsumer !== []) {
-            // Include BILLING after the DM by id OR by date (DM rows are sometimes inserted later with a backdated date).
-            $billingQuery->where(function ($q) use ($latestDmIdByConsumer, $dmCutoffByConsumer, $consumerZoneIds) {
-                $withDm = [];
-                foreach ($consumerZoneIds as $cid) {
-                    if (isset($latestDmIdByConsumer[$cid])) {
-                        $dmId = $latestDmIdByConsumer[$cid];
-                        $cutoff = $dmCutoffByConsumer[$cid] ?? null;
-                        $q->orWhere(function ($inner) use ($cid, $dmId, $cutoff) {
-                            $inner->where(mr_col('consumer_zone_id'), $cid)
-                                ->where(function ($afterDm) use ($dmId, $cutoff) {
-                                    $afterDm->where(mr_col('id'), '>', $dmId);
-                                    if ($cutoff) {
-                                        $afterDm->orWhereDate(mr_col('date'), '>', $cutoff->format('Y-m-d'));
-                                    }
-                                });
-                        });
-                        $withDm[] = $cid;
-                    }
-                }
-                $withoutDm = array_values(array_diff($consumerZoneIds, $withDm));
-                if ($withoutDm !== []) {
-                    $q->orWhereIn(mr_col('consumer_zone_id'), $withoutDm);
-                }
-            });
-        }
-        $billingRows = $billingQuery
+        $billingRows = $this->billingCarryQuery($consumerZoneIds, $latestDmIdByConsumer, $dmCutoffByConsumer)
             ->selectRaw('consumer_zone_id')
             ->selectRaw('SUM(COALESCE(billamount, 0)) as billamount')
             ->selectRaw('SUM(COALESCE(others, 0)) as others')
@@ -230,43 +176,7 @@ class LedgerDmComponentsService
             ];
         }
 
-        $paidByConsumer = [];
-        if (Schema::hasTable('consumer_payments')) {
-            $paymentQuery = ConsumerPayment::query()
-                ->whereIn(ConsumerPayment::consumerZoneIdColumn(), $consumerZoneIds)
-                ->where(mr_col('payment_amount'), '>', 0)
-                ->where(function ($q) {
-                    $q->whereNull(mr_col('remarks'))
-                        ->orWhere(mr_col('remarks'), 'not like', 'Cancelled OR#%');
-                });
-            foreach ($paymentQuery->get() as $payment) {
-                $cid = (int) ($payment->consumer_zone_id ?? $payment->consumer_id ?? 0);
-                if ($cid <= 0) {
-                    continue;
-                }
-                $cutoff = $dmCutoffByConsumer[$cid] ?? null;
-                $paidAt = $payment->paid_at ?? $payment->created_at;
-                if ($cutoff && $paidAt && Carbon::parse($paidAt)->lt($cutoff)) {
-                    continue;
-                }
-                if (! isset($paidByConsumer[$cid])) {
-                    $paidByConsumer[$cid] = [
-                        'current_billing' => 0.0,
-                        'current_mr' => 0.0,
-                        'prio_years' => 0.0,
-                        'current_arrears' => 0.0,
-                        'current_penalty' => 0.0,
-                        'mr_arrears' => 0.0,
-                    ];
-                }
-                $paidByConsumer[$cid]['current_billing'] += (float) ($payment->current_billing ?? 0);
-                $paidByConsumer[$cid]['current_mr'] += (float) ($payment->current_mr ?? 0);
-                $paidByConsumer[$cid]['prio_years'] += (float) ($payment->prio_years ?? 0);
-                $paidByConsumer[$cid]['current_arrears'] += (float) ($payment->current_arrears ?? 0);
-                $paidByConsumer[$cid]['current_penalty'] += (float) ($payment->current_penalty ?? 0);
-                $paidByConsumer[$cid]['mr_arrears'] += (float) ($payment->mr_arrears ?? 0);
-            }
-        }
+        $paidByConsumer = $this->paymentsAfterDmByConsumer($consumerZoneIds, $dmCutoffByConsumer);
 
         foreach ($consumerZoneIds as $cid) {
             $dm = $dmByConsumer[$cid] ?? [
@@ -300,6 +210,268 @@ class LedgerDmComponentsService
         }
 
         return $dmByConsumer;
+    }
+
+    /**
+     * Take this bill month's posted water bill and WMC out of Arrears / MR Arrears.
+     * The receipt prints those as Current Bill and Water Maintenance. Older unpaid
+     * bills and the penalty stay where they are.
+     *
+     * @param  array<int, array{current_arrears: float, penalty: float, others: float, prio_years: float}>  $dmByConsumer
+     * @param  array<int, array<int, int>>  $scheduleIdsByConsumer
+     * @return array<int, array{current_arrears: float, penalty: float, others: float, prio_years: float, current_bill: float, current_meter_rental: float}>
+     */
+    public function peelPostedCycleForConsumers(
+        array $dmByConsumer,
+        string $billMonthYmd,
+        array $scheduleIdsByConsumer = []
+    ): array {
+        $result = [];
+        foreach ($dmByConsumer as $cid => $components) {
+            $result[(int) $cid] = [
+                'current_arrears' => round((float) ($components['current_arrears'] ?? 0), 2),
+                'penalty' => round((float) ($components['penalty'] ?? 0), 2),
+                'others' => round((float) ($components['others'] ?? 0), 2),
+                'prio_years' => round((float) ($components['prio_years'] ?? 0), 2),
+                'current_bill' => 0.0,
+                'current_meter_rental' => 0.0,
+            ];
+        }
+
+        $consumerZoneIds = array_values(array_filter(array_map('intval', array_keys($result))));
+        if ($consumerZoneIds === [] || trim($billMonthYmd) === '') {
+            return $result;
+        }
+
+        try {
+            $cycleYm = Carbon::parse($billMonthYmd)->format('Y-m');
+        } catch (\Throwable $e) {
+            return $result;
+        }
+
+        $dmContext = $this->latestDmContext($consumerZoneIds);
+        $rows = $this->billingCarryQuery($consumerZoneIds, $dmContext['ids'], $dmContext['cutoffs'])
+            ->get($this->billingCarryDetailColumns());
+        $rowsByConsumer = [];
+        foreach ($rows as $row) {
+            $rowsByConsumer[(int) $row->consumer_zone_id][] = $row;
+        }
+
+        $dmBase = $this->getLedgerDmComponentsByConsumer($consumerZoneIds);
+        $paidByConsumer = $this->paymentsAfterDmByConsumer($consumerZoneIds, $dmContext['cutoffs']);
+
+        foreach ($result as $cid => $components) {
+            $priorBill = 0.0;
+            $priorWmc = 0.0;
+            $cycleBill = 0.0;
+            $cycleWmc = 0.0;
+            $scheduleIds = array_map('intval', $scheduleIdsByConsumer[$cid] ?? []);
+            foreach ($rowsByConsumer[$cid] ?? [] as $row) {
+                $bill = (float) ($row->billamount ?? 0);
+                $wmc = (float) ($row->others ?? 0);
+                if ($this->billingRowIsCurrentCycle($row, $cycleYm, $scheduleIds)) {
+                    $cycleBill += $bill;
+                    $cycleWmc += $wmc;
+                } else {
+                    $priorBill += $bill;
+                    $priorWmc += $wmc;
+                }
+            }
+            $cycleBill = round($cycleBill, 2);
+            $cycleWmc = round($cycleWmc, 2);
+            $priorBill = round($priorBill, 2);
+            $priorWmc = round($priorWmc, 2);
+            if ($cycleBill <= 0.009 && $cycleWmc <= 0.009) {
+                continue;
+            }
+
+            $paid = $paidByConsumer[$cid] ?? [];
+            $dmNetArrears = round(max(
+                0.0,
+                (float) ($dmBase[$cid]['current_arrears'] ?? 0) - (float) ($paid['current_arrears'] ?? 0)
+            ), 2);
+            $dmNetOthers = round(max(
+                0.0,
+                (float) ($dmBase[$cid]['others'] ?? 0) - (float) ($paid['mr_arrears'] ?? 0)
+            ), 2);
+
+            $arrears = (float) $components['current_arrears'];
+            $others = (float) $components['others'];
+            $billingInArrears = round(max(0.0, $arrears - min($dmNetArrears, max(0.0, $arrears))), 2);
+            $billingInOthers = round(max(0.0, $others - min($dmNetOthers, max(0.0, $others))), 2);
+            $peelBill = round(min($cycleBill, max(0.0, $billingInArrears - $priorBill)), 2);
+            $peelWmc = round(min($cycleWmc, max(0.0, $billingInOthers - $priorWmc)), 2);
+
+            $result[$cid]['current_arrears'] = round(max(0.0, $arrears - $peelBill), 2);
+            $result[$cid]['others'] = round(max(0.0, $others - $peelWmc), 2);
+            $result[$cid]['current_bill'] = $peelBill;
+            $result[$cid]['current_meter_rental'] = $peelWmc;
+        }
+
+        return $result;
+    }
+
+    /**
+     * @param  array<int, int>  $consumerZoneIds
+     * @return array{ids: array<int, int>, cutoffs: array<int, Carbon>}
+     */
+    private function latestDmContext(array $consumerZoneIds): array
+    {
+        $latestDmIdByConsumer = ConsumerLedger::query()
+            ->whereIn(mr_col('consumer_zone_id'), $consumerZoneIds)
+            ->whereRaw("UPPER(TRIM(trans)) = 'DM'");
+        ConsumerLedgerController::applyVisibleLedgerScope($latestDmIdByConsumer);
+        $latestDmIdByConsumer = $latestDmIdByConsumer
+            ->selectRaw('consumer_zone_id, MAX(id) as max_id')
+            ->groupBy(mr_col('consumer_zone_id'))
+            ->pluck('max_id', 'consumer_zone_id')
+            ->all();
+
+        $ids = [];
+        foreach ($latestDmIdByConsumer as $cid => $maxId) {
+            $ids[(int) $cid] = (int) $maxId;
+        }
+
+        $cutoffs = [];
+        if ($ids !== []) {
+            $dmRows = ConsumerLedger::query()
+                ->whereIn(mr_col('id'), array_values($ids))
+                ->get(['id', 'consumer_zone_id', 'txtime', 'date', 'created_at']);
+            foreach ($dmRows as $dmRow) {
+                $cutoff = $dmRow->txtime ?? $dmRow->date ?? $dmRow->created_at;
+                if ($cutoff) {
+                    $cutoffs[(int) $dmRow->consumer_zone_id] = Carbon::parse($cutoff);
+                }
+            }
+        }
+
+        return ['ids' => $ids, 'cutoffs' => $cutoffs];
+    }
+
+    /**
+     * @param  array<int, int>  $consumerZoneIds
+     * @param  array<int, int>  $latestDmIdByConsumer
+     * @param  array<int, Carbon>  $dmCutoffByConsumer
+     */
+    private function billingCarryQuery(array $consumerZoneIds, array $latestDmIdByConsumer, array $dmCutoffByConsumer)
+    {
+        $billingQuery = ConsumerLedger::query()
+            ->whereIn(mr_col('consumer_zone_id'), $consumerZoneIds)
+            ->whereRaw("UPPER(TRIM(trans)) = 'BILLING'");
+        ConsumerLedgerController::applyVisibleLedgerScope($billingQuery);
+        if ($latestDmIdByConsumer !== []) {
+            // Include BILLING after the DM by id OR by date (DM rows are sometimes inserted later with a backdated date).
+            $billingQuery->where(function ($q) use ($latestDmIdByConsumer, $dmCutoffByConsumer, $consumerZoneIds) {
+                $withDm = [];
+                foreach ($consumerZoneIds as $cid) {
+                    if (isset($latestDmIdByConsumer[$cid])) {
+                        $dmId = $latestDmIdByConsumer[$cid];
+                        $cutoff = $dmCutoffByConsumer[$cid] ?? null;
+                        $q->orWhere(function ($inner) use ($cid, $dmId, $cutoff) {
+                            $inner->where(mr_col('consumer_zone_id'), $cid)
+                                ->where(function ($afterDm) use ($dmId, $cutoff) {
+                                    $afterDm->where(mr_col('id'), '>', $dmId);
+                                    if ($cutoff) {
+                                        $afterDm->orWhereDate(mr_col('date'), '>', $cutoff->format('Y-m-d'));
+                                    }
+                                });
+                        });
+                        $withDm[] = $cid;
+                    }
+                }
+                $withoutDm = array_values(array_diff($consumerZoneIds, $withDm));
+                if ($withoutDm !== []) {
+                    $q->orWhereIn(mr_col('consumer_zone_id'), $withoutDm);
+                }
+            });
+        }
+
+        return $billingQuery;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function billingCarryDetailColumns(): array
+    {
+        $columns = ['id', 'consumer_zone_id', 'date', 'txtime', 'created_at', 'billamount', 'others'];
+        if (Schema::hasColumn('consumer_ledgers', 'schedule_id')) {
+            $columns[] = 'schedule_id';
+        }
+
+        return $columns;
+    }
+
+    /**
+     * @param  list<int>  $scheduleIds
+     */
+    private function billingRowIsCurrentCycle(object $row, string $cycleYm, array $scheduleIds): bool
+    {
+        $scheduleId = (int) ($row->schedule_id ?? 0);
+        if ($scheduleId > 0 && in_array($scheduleId, $scheduleIds, true)) {
+            return true;
+        }
+
+        $raw = $row->date ?? $row->txtime ?? $row->created_at ?? null;
+        if (! $raw) {
+            return false;
+        }
+
+        try {
+            return Carbon::parse($raw)->format('Y-m') === $cycleYm;
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /**
+     * @param  array<int, int>  $consumerZoneIds
+     * @param  array<int, Carbon>  $dmCutoffByConsumer
+     * @return array<int, array{current_billing: float, current_mr: float, prio_years: float, current_arrears: float, current_penalty: float, mr_arrears: float}>
+     */
+    private function paymentsAfterDmByConsumer(array $consumerZoneIds, array $dmCutoffByConsumer): array
+    {
+        $paidByConsumer = [];
+        if ($consumerZoneIds === [] || ! Schema::hasTable('consumer_payments')) {
+            return $paidByConsumer;
+        }
+
+        $paymentQuery = ConsumerPayment::query()
+            ->whereIn(ConsumerPayment::consumerZoneIdColumn(), $consumerZoneIds)
+            ->where(mr_col('payment_amount'), '>', 0)
+            ->where(function ($q) {
+                $q->whereNull(mr_col('remarks'))
+                    ->orWhere(mr_col('remarks'), 'not like', 'Cancelled OR#%');
+            });
+        foreach ($paymentQuery->get() as $payment) {
+            $cid = (int) ($payment->consumer_zone_id ?? $payment->consumer_id ?? 0);
+            if ($cid <= 0 || ! in_array($cid, $consumerZoneIds, true)) {
+                continue;
+            }
+            $cutoff = $dmCutoffByConsumer[$cid] ?? null;
+            $paidAt = $payment->paid_at ?? $payment->created_at;
+            if ($cutoff && $paidAt && Carbon::parse($paidAt)->lt($cutoff)) {
+                continue;
+            }
+            if (! isset($paidByConsumer[$cid])) {
+                $paidByConsumer[$cid] = [
+                    'current_billing' => 0.0,
+                    'current_mr' => 0.0,
+                    'prio_years' => 0.0,
+                    'current_arrears' => 0.0,
+                    'current_penalty' => 0.0,
+                    'mr_arrears' => 0.0,
+                ];
+            }
+            $paidByConsumer[$cid]['current_billing'] += (float) ($payment->current_billing ?? 0);
+            $paidByConsumer[$cid]['current_mr'] += (float) ($payment->current_mr ?? 0);
+            $paidByConsumer[$cid]['prio_years'] += (float) ($payment->prio_years ?? 0);
+            $paidByConsumer[$cid]['current_arrears'] += (float) ($payment->current_arrears ?? 0);
+            $paidByConsumer[$cid]['current_penalty'] += (float) ($payment->current_penalty ?? 0);
+            $paidByConsumer[$cid]['mr_arrears'] += (float) ($payment->mr_arrears ?? 0);
+        }
+
+        return $paidByConsumer;
     }
 
     /**
