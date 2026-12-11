@@ -75,7 +75,7 @@ class BillingProcessController extends Controller
     }
 
     /**
-     * @param  \Illuminate\Database\Eloquent\Builder|\Illuminate\Database\Query\Builder  $query
+     * @param  mixed  $query
      */
     private function applyZoneCodeFilter($query, string $zone, string $column = 'cz.zone_code'): void
     {
@@ -1679,7 +1679,10 @@ class BillingProcessController extends Controller
             $this->applyZoneCodeFilter($query, $zone, 'cz.zone_code');
         }
 
-        return $query->get()->map(function (MeterReadingSchedule $item) {
+        return $query->get()->map(function (object $item) {
+            if (! $item instanceof MeterReadingSchedule) {
+                return [];
+            }
             $currentBill = $item->current_billing !== null ? (float) $item->current_billing : 0.0;
             $arrears = $item->arrears !== null ? (float) $item->arrears : 0.0;
             $maintenanceCharge = $currentBill > 0 ? 20.00 : 0.00;
@@ -4248,9 +4251,14 @@ class BillingProcessController extends Controller
             ->orderBy(mr_col('date'), 'desc')
             ->orderBy(mr_col('id'), 'desc')
             ->get()
-            ->map(function (ConsumerLedger $ledger) {
+            ->map(function (object $ledger) {
+                if (! $ledger instanceof ConsumerLedger) {
+                    return null;
+                }
+
                 return $this->formatDmLedgerRow($ledger);
             })
+            ->filter()
             ->values();
 
         return response()->json([

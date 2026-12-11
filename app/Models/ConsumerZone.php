@@ -249,7 +249,7 @@ class ConsumerZone extends Model
     /**
      * Match zone_code for new alphanumeric zones (1A, Z3) and legacy padded numeric codes.
      *
-     * @param  \Illuminate\Database\Eloquent\Builder|\Illuminate\Database\Query\Builder  $query
+     * @param  mixed  $query
      */
     public static function applyZoneCodeConstraint($query, string $zone, string $column = 'zone_code'): void
     {
