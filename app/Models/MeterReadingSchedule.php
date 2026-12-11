@@ -156,6 +156,10 @@ class MeterReadingSchedule extends Model
             : ($this->consumerZone()->value('zone_code'));
     }
 
+    /**
+     * @param  Builder<static>  $query
+     * @return Builder<static>
+     */
     public function scopeForZoneCode(Builder $query, string $zone): Builder
     {
         return $query->whereHas('consumerZone', function (Builder $q) use ($zone) {
@@ -163,6 +167,10 @@ class MeterReadingSchedule extends Model
         });
     }
 
+    /**
+     * @param  Builder<static>  $query
+     * @return Builder<static>
+     */
     public function scopeJoinConsumerZone(Builder $query, string $alias = 'cz'): Builder
     {
         $table = $query->getModel()->getTable();
@@ -182,6 +190,10 @@ class MeterReadingSchedule extends Model
         return "CAST(SUBSTRING_INDEX(TRIM(COALESCE({$accountColumn}, '')), '-', -1) AS UNSIGNED)";
     }
 
+    /**
+     * @param  Builder<static>  $query
+     * @return Builder<static>
+     */
     public function scopeOrderByAccountNumberTail(Builder $query): Builder
     {
         $driver = $query->getConnection()->getDriverName();

@@ -11,8 +11,6 @@ use App\Models\ConsumerLedger;
 use App\Models\Penalty;
 use App\Models\LROLedger;
 use App\Support\SundryLedgerRemarks;
-use App\Http\Controllers\ConsumerLedgerController;
-use App\Services\LedgerDmComponentsService;
 use Carbon\Carbon;
 use App\Imports\PreviousReadingImport;
 use App\Services\BillMonthDetailsService;
@@ -796,64 +794,6 @@ class MeterReadingController extends Controller
 
             $scheduleIds = $schedules->pluck(mr_col('id'))->all();
 
-            // Refresh schedule breakdown from live DM components (keep PY / Penalty / MR / Arrears).
-            $consumerIds = $schedules->pluck(mr_col('consumer_zone_id'))->filter()->map(fn ($id) => (int) $id)->unique()->values()->all();
-            $footerBalances = ConsumerLedgerController::computeAccountLedgerFooterBalancesBulk($consumerIds);
-            $dmService = app(LedgerDmComponentsService::class);
-            $dmByConsumer = $dmService->computeForConsumers($consumerIds);
-            $scheduleIdsByConsumer = [];
-            foreach ($schedules as $scheduleRow) {
-                $rowCid = (int) ($scheduleRow->consumer_zone_id ?? 0);
-                if ($rowCid <= 0) {
-                    continue;
-                }
-                $scheduleIdsByConsumer[$rowCid][] = (int) $scheduleRow->getKey();
-            }
-            $peeledByConsumer = $dmService->peelPostedCycleForConsumers(
-                $dmByConsumer,
-                $billMonth,
-                $scheduleIdsByConsumer
-            );
-
-            foreach ($schedules as $schedule) {
-                $cid = (int) ($schedule->consumer_zone_id ?? 0);
-                if ($cid <= 0) {
-                    continue;
-                }
-                $ledgerBalance = round((float) ($footerBalances[$cid] ?? 0), 2);
-                $dm = $dmByConsumer[$cid] ?? [
-                    'current_arrears' => (float) ($schedule->arrears ?? 0),
-                    'penalty' => (float) ($schedule->penalty ?? 0),
-                    'others' => (float) ($schedule->meter_rental_arrears ?? 0),
-                    'prio_years' => (float) ($schedule->prior_years ?? 0),
-                ];
-                $peeled = $peeledByConsumer[$cid] ?? null;
-                $reconciled = $dmService->reconcileOutstandingToLedgerBalance(
-                    (float) ($peeled['current_arrears'] ?? $dm['current_arrears'] ?? 0),
-                    (float) ($peeled['penalty'] ?? $dm['penalty'] ?? 0),
-                    (float) ($peeled['others'] ?? $dm['others'] ?? 0),
-                    (float) ($peeled['prio_years'] ?? $dm['prio_years'] ?? 0),
-                    $ledgerBalance,
-                    (float) ($peeled['current_bill'] ?? 0),
-                    (float) ($peeled['current_meter_rental'] ?? 0)
-                );
-                $total = round(
-                    (float) $reconciled['current_arrears']
-                    + (float) $reconciled['penalty']
-                    + (float) $reconciled['others']
-                    + (float) $reconciled['prio_years'],
-                    2
-                );
-
-                $schedule->update(MeterReadingSchedule::filterTableAttributes([
-                    'arrears' => (float) $reconciled['current_arrears'],
-                    'penalty' => (float) $reconciled['penalty'],
-                    'meter_rental_arrears' => (float) $reconciled['others'],
-                    'prior_years' => (float) $reconciled['prio_years'],
-                    'total_amount' => $total,
-                ]));
-            }
-
             $updated = MeterReadingSchedule::query()->whereIn(mr_col('id'), $scheduleIds)
                 ->update($this->scheduleAssignmentUpdatePayload($readerId));
 
@@ -1036,29 +976,8 @@ class MeterReadingController extends Controller
                     'name' => $this->formatName($firstSchedule->assignedReader),
                     'email' => $firstSchedule->assignedReader->email
                 ] : null,
-                'schedules' => $schedules->map(function (MeterReadingSchedule $schedule) {
-                    $prevReadingDate = $schedule->previous_reading_date;
-                    $scheduleBillMonth = $schedule->bill_month;
-                    $scheduleBillDate = $schedule->bill_date;
-                    $scheduleDueDate = $schedule->due_date;
-                    return [
-                        'id' => $schedule->id,
-                        'sedr_number' => $schedule->sedr_number,
-                        'account_number' => $schedule->account_number,
-                        'account_name' => $schedule->account_name,
-                        'address' => $schedule->address,
-                        'zone' => $schedule->zone,
-                        'category' => $schedule->category,
-                        'meter_number' => $schedule->meter_number,
-                        'previous_reading' => $schedule->previous_reading,
-                        'previous_reading_date' => $prevReadingDate instanceof \DateTimeInterface ? $prevReadingDate->format('m/d/Y') : null,
-                        'current_reading' => $schedule->current_reading,
-                        'consumption' => $schedule->consumption,
-                        'bill_month' => $scheduleBillMonth instanceof \DateTimeInterface ? $scheduleBillMonth->format('Y-m-d') : null,
-                        'bill_date' => $scheduleBillDate instanceof \DateTimeInterface ? $scheduleBillDate->format('m/d/Y') : null,
-                        'due_date' => $scheduleDueDate instanceof \DateTimeInterface ? $scheduleDueDate->format('m/d/Y') : null,
-                        'status' => $schedule->status
-                    ];
+                'schedules' => $schedules->map(function (object $schedule) {
+                    return $this->mobileDownloadScheduleRow($schedule);
                 })
             ];
 
@@ -2141,94 +2060,137 @@ class MeterReadingController extends Controller
         $request->validate([
             'account_number' => ['required', 'string'],
         ]);
-        
-        $accountNumber = strtoupper(trim($request->input('account_number')));
-        $normalizedAccount = str_replace('-', '', $accountNumber);
-        
-        // Find consumer
-        $consumer = ConsumerZone::where(function($query) use ($accountNumber, $normalizedAccount) {
-            $query->where(mr_col('account_no'), $accountNumber)
-                  ->orWhereRaw("REPLACE(account_no, '-', '') = ?", [$normalizedAccount])
-                  ->orWhereRaw("UPPER(TRIM(account_no)) = ?", [$accountNumber]);
-        })->first();
-        
-        if (!$consumer) {
+
+        $consumer = $this->findConsumerByAccountNumber(
+            strtoupper(trim((string) $request->input('account_number')))
+        );
+
+        if (! $consumer) {
             return response()->json([
                 'success' => false,
                 'message' => 'Consumer not found.',
             ], 404);
         }
-        
-        // Unpaid months: BILLING/BILL and DM carry-forward (SC / opening balance).
+
+        return response()->json([
+            'success' => true,
+            'data' => $this->unpaidBillMonthsForConsumer($consumer),
+        ]);
+    }
+
+    private function findConsumerByAccountNumber(string $accountNumber): ?ConsumerZone
+    {
+        $normalizedAccount = str_replace('-', '', $accountNumber);
+
+        return ConsumerZone::where(function ($query) use ($accountNumber, $normalizedAccount) {
+            $query->where(mr_col('account_no'), $accountNumber)
+                ->orWhereRaw("REPLACE(account_no, '-', '') = ?", [$normalizedAccount])
+                ->orWhereRaw("UPPER(TRIM(account_no)) = ?", [$accountNumber]);
+        })->first();
+    }
+
+    /**
+     * @return list<array{key: string, display: string, schedule_id: mixed}>
+     */
+    private function unpaidBillMonthsForConsumer(ConsumerZone $consumer): array
+    {
         $ledgerEntries = ConsumerLedger::query()->where(mr_col('consumer_zone_id'), $consumer->id)
             ->whereIn(mr_col('trans'), ['BILLING', 'BILL', 'DM'])
             ->where(mr_col('debit'), '>', 0)
             ->orderBy(mr_col('date'), 'desc')
             ->get();
-        
+
         $billMonthsData = [];
         $seenMonths = [];
         $scheduleIds = $ledgerEntries->pluck('schedule_id')->filter()->unique()->values();
         $schedulesById = $scheduleIds->isEmpty()
             ? collect()
             : MeterReadingSchedule::query()->whereIn(mr_col('id'), $scheduleIds)->get()->keyBy('id');
-        
+
         foreach ($ledgerEntries as $ledger) {
-            $schedule = $ledger->schedule_id ? ($schedulesById[$ledger->schedule_id] ?? null) : null;
-            
-            // Determine bill month
-            $sortDate = null;
-            if ($schedule && $schedule->bill_month) {
-                try {
-                    $billMonthDate = Carbon::parse($schedule->bill_month);
-                    $billMonthKey = $billMonthDate->format('m-Y');
-                    $billMonthDisplay = $billMonthDate->format('M Y');
-                    $sortDate = $schedule->bill_month;
-                } catch (Exception $e) {
-                    continue;
-                }
-            } else {
-                // Use ledger date
-                try {
-                    $billMonthDate = Carbon::parse($ledger->date);
-                    $billMonthKey = $billMonthDate->format('m-Y');
-                    $billMonthDisplay = $billMonthDate->format('M Y');
-                    $sortDate = $ledger->date;
-                } catch (Exception $e) {
-                    continue;
-                }
+            $month = $this->unpaidBillMonthFromLedger($ledger, $schedulesById);
+            if ($month === null || isset($seenMonths[$month['key']])) {
+                continue;
             }
-            
-            // Add to list if not already seen
-            if (!isset($seenMonths[$billMonthKey])) {
-                $billMonthsData[] = [
-                    'key' => $billMonthKey,
-                    'display' => $billMonthDisplay,
-                    'schedule_id' => $ledger->schedule_id,
-                    'sort_date' => $sortDate,
-                ];
-                $seenMonths[$billMonthKey] = true;
-            }
+
+            $billMonthsData[] = $month;
+            $seenMonths[$month['key']] = true;
         }
-        
-        // Sort by date descending (latest first)
-        usort($billMonthsData, function($a, $b) {
-            return strtotime($b['sort_date']) - strtotime($a['sort_date']);
+
+        usort($billMonthsData, function ($a, $b) {
+            return strtotime((string) $b['sort_date']) - strtotime((string) $a['sort_date']);
         });
-        
-        // Remove sort_date from final output
-        $billMonths = array_map(function($item) {
+
+        return array_map(function ($item) {
             return [
                 'key' => $item['key'],
                 'display' => $item['display'],
                 'schedule_id' => $item['schedule_id'],
             ];
         }, $billMonthsData);
-        
-        return response()->json([
-            'success' => true,
-            'data' => $billMonths,
-        ]);
+    }
+
+    /**
+     * @param  \Illuminate\Support\Collection<int|string, mixed>  $schedulesById
+     * @return array{key: string, display: string, schedule_id: mixed, sort_date: mixed}|null
+     */
+    private function unpaidBillMonthFromLedger(object $ledger, $schedulesById): ?array
+    {
+        if (! $ledger instanceof ConsumerLedger) {
+            return null;
+        }
+
+        $schedule = $ledger->schedule_id ? ($schedulesById[$ledger->schedule_id] ?? null) : null;
+        $sourceDate = ($schedule instanceof MeterReadingSchedule && $schedule->bill_month)
+            ? $schedule->bill_month
+            : $ledger->date;
+
+        try {
+            $billMonthDate = Carbon::parse($sourceDate);
+        } catch (Exception $e) {
+            return null;
+        }
+
+        return [
+            'key' => $billMonthDate->format('m-Y'),
+            'display' => $billMonthDate->format('M Y'),
+            'schedule_id' => $ledger->schedule_id,
+            'sort_date' => $sourceDate,
+        ];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function mobileDownloadScheduleRow(object $schedule): array
+    {
+        if (! $schedule instanceof MeterReadingSchedule) {
+            return [];
+        }
+
+        $prevReadingDate = $schedule->previous_reading_date;
+        $scheduleBillMonth = $schedule->bill_month;
+        $scheduleBillDate = $schedule->bill_date;
+        $scheduleDueDate = $schedule->due_date;
+
+        return [
+            'id' => $schedule->id,
+            'sedr_number' => $schedule->sedr_number,
+            'account_number' => $schedule->account_number,
+            'account_name' => $schedule->account_name,
+            'address' => $schedule->address,
+            'zone' => $schedule->zone,
+            'category' => $schedule->category,
+            'meter_number' => $schedule->meter_number,
+            'previous_reading' => $schedule->previous_reading,
+            'previous_reading_date' => $prevReadingDate instanceof \DateTimeInterface ? $prevReadingDate->format('m/d/Y') : null,
+            'current_reading' => $schedule->current_reading,
+            'consumption' => $schedule->consumption,
+            'bill_month' => $scheduleBillMonth instanceof \DateTimeInterface ? $scheduleBillMonth->format('Y-m-d') : null,
+            'bill_date' => $scheduleBillDate instanceof \DateTimeInterface ? $scheduleBillDate->format('m/d/Y') : null,
+            'due_date' => $scheduleDueDate instanceof \DateTimeInterface ? $scheduleDueDate->format('m/d/Y') : null,
+            'status' => $schedule->status,
+        ];
     }
     
     /**
