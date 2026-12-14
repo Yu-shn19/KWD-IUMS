@@ -145,7 +145,7 @@ class LedgerDmComponentsService
      * Next-month assign buckets:
      * - Subtract payments from the same column (Prior Years first via prio_years).
      * - Unpaid BILLING billamount → Current Arrears (not Prior Years).
-     * - Unpaid BILLING others (WMC) → MR Arrears.
+     * - MR payments (current_mr + mr_arrears): FIFO — clear DM Others first, remainder → BILLING WMC.
      * - If a post-DM payment brought the ledger to ₱0, treat DM buckets as settled and
      *   only carry BILLING / payments after that payoff (fixes stale DM Others e.g. 40 → 20).
      *
@@ -214,13 +214,22 @@ class LedgerDmComponentsService
             ];
 
             $unpaidCurrentBill = round(max(0.0, $billing['billamount'] - ($paid['current_billing'] ?? 0)), 2);
-            $unpaidWmc = round(max(0.0, $billing['others'] - ($paid['current_mr'] ?? 0)), 2);
+
+            // FIFO for Meter Rental: apply current_mr + mr_arrears to DM Others first,
+            // then remainder to unpaid BILLING WMC (avoids leftover mr_arrears being discarded
+            // while BILLING others stay full — e.g. 2039: paid 80 → DM 60 cleared → WMC left 40).
+            $mrPaid = round((float) ($paid['current_mr'] ?? 0) + (float) ($paid['mr_arrears'] ?? 0), 2);
+            $dmOthers = round((float) ($dm['others'] ?? 0), 2);
+            $appliedToDmMr = round(min($dmOthers, $mrPaid), 2);
+            $dmOthersLeft = round(max(0.0, $dmOthers - $appliedToDmMr), 2);
+            $mrPaidLeftForWmc = round(max(0.0, $mrPaid - $appliedToDmMr), 2);
+            $unpaidWmc = round(max(0.0, (float) ($billing['others'] ?? 0) - $mrPaidLeftForWmc), 2);
 
             $dmByConsumer[$cid] = [
                 'prio_years' => round(max(0.0, (float) $dm['prio_years'] - ($paid['prio_years'] ?? 0)), 2),
                 'current_arrears' => round(max(0.0, (float) $dm['current_arrears'] - ($paid['current_arrears'] ?? 0)) + $unpaidCurrentBill, 2),
                 'penalty' => round(max(0.0, (float) $dm['penalty'] - ($paid['current_penalty'] ?? 0)), 2),
-                'others' => round(max(0.0, (float) $dm['others'] - ($paid['mr_arrears'] ?? 0)) + $unpaidWmc, 2),
+                'others' => round($dmOthersLeft + $unpaidWmc, 2),
             ];
         }
 
