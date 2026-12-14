@@ -2543,9 +2543,11 @@ class ReportController extends Controller
         }
 
         $czIdCol = DisconnectionOrder::consumerZoneIdColumn();
-        $query = DisconnectionOrder::query()
-            ->join(mr_col('consumer_zone as cz'), 'cz.id', '=', 'disconnection_orders.' . $czIdCol)
-            ->where(mr_col('disconnection_orders.status'), 'assigned')
+        // Use the query builder (not Eloquent models): DisconnectionOrder::getZoneCodeAttribute()
+        // would ignore the grouped SQL alias and return null → blank chart labels / dead clicks.
+        $query = DB::table(mr_col('disconnection_orders as d'))
+            ->join(mr_col('consumer_zone as cz'), 'cz.id', '=', 'd.' . $czIdCol)
+            ->where(mr_col('d.status'), 'assigned')
             ->whereNotNull(mr_col('cz.zone_code'))
             ->where(mr_col('cz.zone_code'), '!=', '');
 
@@ -2563,7 +2565,8 @@ class ReportController extends Controller
             return [['—'], [0], 0];
         }
 
-        $labels = $rows->map(fn ($r) => 'Zone ' . trim((string) $r->zone_code))->values()->all();
+        // X-axis uses zone_code only (e.g. 1A, Z4) so labels stay readable and click maps 1:1.
+        $labels = $rows->map(fn ($r) => trim((string) ($r->zone_code ?? '')))->values()->all();
         $data = $rows->map(fn ($r) => (int) $r->total)->values()->all();
         $total = array_sum($data);
 
@@ -3213,6 +3216,7 @@ class ReportController extends Controller
 
     /**
      * JSON list for Visual Summary disconnection-by-zone drill-down modal.
+     * Matches Disconnection Management → Saved / Assigned Orders (status = assigned).
      */
     public function visualSummaryDisconnectionOrdersByZone(Request $request)
     {
@@ -3223,6 +3227,7 @@ class ReportController extends Controller
         if (!Schema::hasTable('disconnection_orders')) {
             return response()->json([
                 'success' => true,
+                'zone_code' => trim((string) $request->input('zone_code')),
                 'count' => 0,
                 'orders' => [],
             ]);
@@ -3231,7 +3236,7 @@ class ReportController extends Controller
         $zoneCode = trim((string) $request->input('zone_code'));
         $czIdCol = DisconnectionOrder::consumerZoneIdColumn();
 
-        $orders = DisconnectionOrder::query()
+        $orderModels = DisconnectionOrder::query()
             ->with(['consumerZone', 'disconnector'])
             ->join(mr_col('consumer_zone as cz'), 'cz.id', '=', 'disconnection_orders.' . $czIdCol)
             ->where(mr_col('disconnection_orders.status'), 'assigned')
@@ -3241,28 +3246,71 @@ class ReportController extends Controller
             ->select('disconnection_orders.*')
             ->orderByDesc(mr_col('disconnection_orders.created_at'))
             ->limit(500)
-            ->get()
-            ->map(function (DisconnectionOrder $order) {
-                $outstanding = round((float) ($order->total_outstanding ?? 0), 2);
+            ->get();
 
-                return [
-                    'date_saved' => $order->created_at
-                        ? Carbon::parse($order->created_at)->format('m/d/Y h:i A')
-                        : '—',
-                    'account_no' => $order->account_no ?? '—',
-                    'account_name' => $order->account_name ?? '—',
-                    'assigned_to' => optional($order->disconnector)->name ?? '—',
-                    'current_billing' => '₱ ' . $this->visualSummaryFormatCurrency(0),
-                    'outstanding' => '₱ ' . $this->visualSummaryFormatCurrency($outstanding),
-                    'status' => ucfirst((string) ($order->status ?? 'Assigned')),
-                ];
-            });
+        $currentBillByConsumer = $this->visualSummaryLatestCurrentBillsByConsumerZoneIds(
+            $orderModels->pluck('consumer_zone_id')->filter()->unique()->values()->all()
+        );
+
+        $orders = $orderModels->map(function (DisconnectionOrder $order) use ($currentBillByConsumer) {
+            $outstanding = round((float) ($order->total_outstanding ?? 0), 2);
+            $rawCurrentBill = (float) $currentBillByConsumer->get((int) $order->consumer_zone_id, 0);
+            $currentBillWithWm = round($rawCurrentBill + 20, 2);
+
+            return [
+                'date_saved' => $order->created_at
+                    ? Carbon::parse($order->created_at)->format('M d, Y h:i A')
+                    : '—',
+                'account_no' => $order->account_no ?? '—',
+                'account_name' => $order->account_name ?? '—',
+                'assigned_to' => optional($order->disconnector)->name ?? 'Unassigned',
+                'current_billing' => number_format($currentBillWithWm, 2, '.', ','),
+                'outstanding' => number_format($outstanding, 2, '.', ','),
+                'status' => ucfirst((string) ($order->status ?? 'Assigned')),
+            ];
+        });
 
         return response()->json([
             'success' => true,
+            'zone_code' => $zoneCode,
             'count' => $orders->count(),
             'orders' => $orders->values(),
         ]);
+    }
+
+    /**
+     * Latest downloaded_readings.current_billing per consumer_zone_id (same source as Disconnection Management).
+     *
+     * @param  list<int|string>  $consumerZoneIds
+     */
+    protected function visualSummaryLatestCurrentBillsByConsumerZoneIds(array $consumerZoneIds): Collection
+    {
+        $ids = collect($consumerZoneIds)->map(fn ($id) => (int) $id)->filter()->unique()->values()->all();
+        if ($ids === [] || !Schema::hasTable('downloaded_readings') || !Schema::hasColumn('downloaded_readings', 'current_billing')) {
+            return collect();
+        }
+
+        $czCol = Schema::hasColumn('downloaded_readings', 'consumer_zone_id')
+            ? 'consumer_zone_id'
+            : null;
+        if ($czCol === null) {
+            return collect();
+        }
+
+        return DB::table(mr_col('downloaded_readings as dr'))
+            ->whereIn(mr_col('dr.' . $czCol), $ids)
+            ->whereNotNull(mr_col('dr.current_billing'))
+            ->orderBy(mr_col('dr.' . $czCol))
+            ->orderByDesc(mr_col('dr.reading_date'))
+            ->orderByDesc(mr_col('dr.created_at'))
+            ->orderByDesc(mr_col('dr.id'))
+            ->get([mr_col('dr.' . $czCol . ' as consumer_zone_id'), mr_col('dr.current_billing')])
+            ->groupBy(fn ($row) => (int) $row->consumer_zone_id)
+            ->map(function ($items) {
+                $first = $items->first();
+
+                return $first ? (float) ($first->current_billing ?? 0) : 0.0;
+            });
     }
 
     /**

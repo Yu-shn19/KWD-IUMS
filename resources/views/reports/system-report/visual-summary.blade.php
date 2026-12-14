@@ -543,6 +543,7 @@
                                     </div>
                                     <div class="vs-zone-legend">
                                         <span class="legend-swatch" style="background:#e74a3b;"></span>Remaining
+                                        <span class="text-muted ml-2" style="font-size:0.72rem;">· Click a bar to view assigned orders</span>
                                     </div>
                                 </div>
                             </div>
@@ -1336,7 +1337,10 @@
 
         if (!modalEl || !tbody) return;
 
-        if (zoneLabelEl) zoneLabelEl.textContent = zoneCode;
+        const code = String(zoneCode || '').replace(/^Zone\s+/i, '').trim();
+        if (!code || code === '—') return;
+
+        if (zoneLabelEl) zoneLabelEl.textContent = code;
         if (countEl) countEl.textContent = '0';
         tbody.innerHTML = '';
         if (loadingEl) loadingEl.style.display = '';
@@ -1350,15 +1354,30 @@
             jQuery(modalEl).modal('show');
         }
 
-        fetch(`{{ route('visual-summary.disconnection-orders-by-zone') }}?zone_code=${encodeURIComponent(zoneCode)}`, {
+        fetch(`{{ route('visual-summary.disconnection-orders-by-zone') }}?zone_code=${encodeURIComponent(code)}`, {
+            credentials: 'same-origin',
             headers: {
                 'Accept': 'application/json',
                 'X-Requested-With': 'XMLHttpRequest',
             },
         })
-            .then((res) => res.json())
+            .then(async (res) => {
+                let data = {};
+                try {
+                    data = await res.json();
+                } catch (e) {
+                    throw new Error('Invalid server response.');
+                }
+                if (!res.ok) {
+                    throw new Error(data.message || 'Request failed');
+                }
+                return data;
+            })
             .then((data) => {
                 if (loadingEl) loadingEl.style.display = 'none';
+                if (data.zone_code && zoneLabelEl) {
+                    zoneLabelEl.textContent = data.zone_code;
+                }
                 if (!data.success || !Array.isArray(data.orders) || data.orders.length === 0) {
                     if (emptyEl) emptyEl.style.display = '';
                     return;
@@ -1368,13 +1387,13 @@
                 data.orders.forEach((row) => {
                     const tr = document.createElement('tr');
                     tr.innerHTML = `
-                        <td>${row.date_saved ?? '—'}</td>
-                        <td>${row.account_no ?? '—'}</td>
-                        <td>${row.account_name ?? '—'}</td>
-                        <td>${row.assigned_to ?? '—'}</td>
-                        <td class="text-right">${row.current_billing ?? '0.00'}</td>
-                        <td class="text-right text-danger font-weight-bold">${row.outstanding ?? '0.00'}</td>
-                        <td><span class="badge badge-primary">${row.status ?? 'Assigned'}</span></td>
+                        <td>${escapeHtml(row.date_saved)}</td>
+                        <td>${escapeHtml(row.account_no)}</td>
+                        <td>${escapeHtml(row.account_name)}</td>
+                        <td>${escapeHtml(row.assigned_to)}</td>
+                        <td class="text-right">${escapeHtml(row.current_billing ?? '0.00')}</td>
+                        <td class="text-right text-danger font-weight-bold">${escapeHtml(row.outstanding ?? '0.00')}</td>
+                        <td><span class="badge badge-primary">${escapeHtml(row.status ?? 'Assigned')}</span></td>
                     `;
                     tbody.appendChild(tr);
                 });
@@ -1389,27 +1408,59 @@
             });
     }
 
-    // Accounts for disconnection by zone — vertical bars (Zone 1 → Zone 9)
+    // Remaining to disconnect by zone — click a bar to open assigned orders
     var ctxZoneDiscon = document.getElementById("zoneDisconnectionChart");
     if (ctxZoneDiscon) {
+        const disconLabels = @json($zoneDisconnectionChartLabelsSorted);
+        const disconData = @json($zoneDisconnectionChartDataSorted);
         const disconOptions = zoneBarOptions(false, (v) => v, (v) => String(Math.round(Number(v))), '#e74a3b');
         disconOptions.scales.y.ticks = { stepSize: 1, precision: 0 };
+        disconOptions.scales.x.ticks = {
+            autoSkip: false,
+            maxRotation: 0,
+            minRotation: 0,
+            font: { size: 11, weight: '700' },
+        };
+        disconOptions.plugins = disconOptions.plugins || {};
+        disconOptions.plugins.tooltip = {
+            callbacks: {
+                title: function (items) {
+                    const idx = items?.[0]?.dataIndex;
+                    const label = (typeof idx === 'number' ? disconLabels[idx] : null)
+                        ?? items?.[0]?.label
+                        ?? '';
+                    const code = String(label).replace(/^Zone\s+/i, '').trim();
+                    return code && code !== '—' ? ('Zone ' + code) : 'Zone';
+                }
+            }
+        };
+
+        function zoneCodeFromDisconIndex(index) {
+            if (typeof index !== 'number' || index < 0) return '';
+            const label = disconLabels[index] ?? '';
+            return String(label).replace(/^Zone\s+/i, '').trim();
+        }
+
+        function handleDisconBarActivate(index) {
+            const zoneCode = zoneCodeFromDisconIndex(index);
+            if (zoneCode && zoneCode !== '—') {
+                openZoneDisconnectionModal(zoneCode);
+            }
+        }
+
         disconOptions.onClick = function (evt, elements, chart) {
             if (!elements.length) return;
-            const index = elements[0].index;
-            const label = chart.data.labels[index];
-            if (!label || label === '—') return;
-            const zoneCode = String(label).replace(/^Zone\s+/i, '').trim();
-            if (zoneCode) openZoneDisconnectionModal(zoneCode);
+            handleDisconBarActivate(elements[0].index);
         };
         disconOptions.onHover = function (evt, elements) {
             ctxZoneDiscon.style.cursor = elements.length ? 'pointer' : 'default';
         };
-        new Chart(ctxZoneDiscon, {
+
+        const zoneDisconChart = new Chart(ctxZoneDiscon, {
             type: 'bar',
             plugins: [barValueLabelPlugin],
             data: {
-                labels: @json($zoneDisconnectionChartLabelsSorted),
+                labels: disconLabels,
                 datasets: [{
                     label: "Remaining",
                     backgroundColor: "#e74a3b",
@@ -1417,11 +1468,27 @@
                     borderColor: "#e74a3b",
                     borderRadius: 4,
                     maxBarThickness: 42,
-                    data: @json($zoneDisconnectionChartDataSorted),
+                    data: disconData,
                 }],
             },
             options: disconOptions
         });
+
+        // Native click fallback (covers Chart.js version / hit-detection quirks)
+        ctxZoneDiscon.onclick = function (evt) {
+            try {
+                const points = typeof zoneDisconChart.getElementsAtEventForMode === 'function'
+                    ? zoneDisconChart.getElementsAtEventForMode(evt, 'nearest', { intersect: true }, true)
+                    : (typeof zoneDisconChart.getElementsAtEvent === 'function'
+                        ? zoneDisconChart.getElementsAtEvent(evt)
+                        : []);
+                if (points && points.length) {
+                    handleDisconBarActivate(points[0].index);
+                }
+            } catch (e) {
+                // ignore
+            }
+        };
     }
 
     (function () {
