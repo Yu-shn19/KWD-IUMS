@@ -146,6 +146,8 @@ class LedgerDmComponentsService
      * - Subtract payments from the same column (Prior Years first via prio_years).
      * - Unpaid BILLING billamount → Current Arrears (not Prior Years).
      * - Unpaid BILLING others (WMC) → MR Arrears.
+     * - If a post-DM payment brought the ledger to ₱0, treat DM buckets as settled and
+     *   only carry BILLING / payments after that payoff (fixes stale DM Others e.g. 40 → 20).
      *
      * @param  array<int, int>  $consumerZoneIds
      * @param  array<int, array{current_arrears: float, penalty: float, others: float, prio_years: float}>  $dmByConsumer
@@ -161,30 +163,43 @@ class LedgerDmComponentsService
         $dmContext = $this->latestDmContext($consumerZoneIds);
         $latestDmIdByConsumer = $dmContext['ids'];
         $dmCutoffByConsumer = $dmContext['cutoffs'];
+        $clearedAtByConsumer = $this->lastPaidToZeroAfterDmByConsumer($consumerZoneIds, $dmCutoffByConsumer);
 
-        $billingCarryByConsumer = [];
-        $billingRows = $this->billingCarryQuery($consumerZoneIds, $latestDmIdByConsumer, $dmCutoffByConsumer)
-            ->selectRaw('consumer_zone_id')
-            ->selectRaw('SUM(COALESCE(billamount, 0)) as billamount')
-            ->selectRaw('SUM(COALESCE(others, 0)) as others')
-            ->groupBy(mr_col('consumer_zone_id'))
-            ->get();
-        foreach ($billingRows as $row) {
-            $billingCarryByConsumer[(int) $row->consumer_zone_id] = [
-                'billamount' => round((float) ($row->billamount ?? 0), 2),
-                'others' => round((float) ($row->others ?? 0), 2),
-            ];
-        }
+        $billingCarryByConsumer = $this->billingCarryTotalsByConsumer(
+            $consumerZoneIds,
+            $latestDmIdByConsumer,
+            $dmCutoffByConsumer,
+            $clearedAtByConsumer
+        );
 
-        $paidByConsumer = $this->paymentsAfterDmByConsumer($consumerZoneIds, $dmCutoffByConsumer);
+        $paidByConsumer = $this->paymentsAfterDmByConsumer(
+            $consumerZoneIds,
+            $this->effectivePaymentCutoffs($dmCutoffByConsumer, $clearedAtByConsumer),
+            array_keys($clearedAtByConsumer)
+        );
+
+        $penaltyAfterClearByConsumer = $this->penaltyPostedAfterClearByConsumer(
+            $consumerZoneIds,
+            $clearedAtByConsumer
+        );
 
         foreach ($consumerZoneIds as $cid) {
+            $clearedAt = $clearedAtByConsumer[$cid] ?? null;
             $dm = $dmByConsumer[$cid] ?? [
                 'current_arrears' => 0.0,
                 'penalty' => 0.0,
                 'others' => 0.0,
                 'prio_years' => 0.0,
             ];
+            // Full payoff after DM settles the opening DM snapshot (incl. stale MR Others).
+            if ($clearedAt !== null) {
+                $dm = [
+                    'current_arrears' => 0.0,
+                    'penalty' => (float) ($penaltyAfterClearByConsumer[$cid] ?? 0),
+                    'others' => 0.0,
+                    'prio_years' => 0.0,
+                ];
+            }
             $paid = $paidByConsumer[$cid] ?? [
                 'current_billing' => 0.0,
                 'current_mr' => 0.0,
@@ -210,6 +225,191 @@ class LedgerDmComponentsService
         }
 
         return $dmByConsumer;
+    }
+
+    /**
+     * @param  array<int, Carbon>  $dmCutoffByConsumer
+     * @param  array<int, Carbon>  $clearedAtByConsumer
+     * @return array<int, Carbon>
+     */
+    private function effectivePaymentCutoffs(array $dmCutoffByConsumer, array $clearedAtByConsumer): array
+    {
+        $cutoffs = $dmCutoffByConsumer;
+        foreach ($clearedAtByConsumer as $cid => $clearedAt) {
+            $cid = (int) $cid;
+            $existing = $cutoffs[$cid] ?? null;
+            if ($existing === null || $clearedAt->gt($existing)) {
+                $cutoffs[$cid] = $clearedAt;
+            }
+        }
+
+        return $cutoffs;
+    }
+
+    /**
+     * Latest ledger date where a PAYMENT brought running balance to ≤ 0 after the DM.
+     *
+     * @param  array<int, int>  $consumerZoneIds
+     * @param  array<int, Carbon>  $dmCutoffByConsumer
+     * @return array<int, Carbon>
+     */
+    private function lastPaidToZeroAfterDmByConsumer(array $consumerZoneIds, array $dmCutoffByConsumer): array
+    {
+        if ($consumerZoneIds === []) {
+            return [];
+        }
+
+        $query = ConsumerLedger::query()
+            ->whereIn(mr_col('consumer_zone_id'), $consumerZoneIds);
+        ConsumerLedgerController::applyVisibleLedgerScope($query);
+        ConsumerLedgerController::applyAccountLedgerDisplayOrder($query);
+        $rows = $query->get([
+            'id',
+            'consumer_zone_id',
+            'debit',
+            'credit',
+            'trans',
+            'date',
+            'txtime',
+            'created_at',
+        ]);
+
+        $result = [];
+        foreach ($rows->groupBy(fn ($row) => (int) $row->consumer_zone_id) as $cid => $ledgers) {
+            $cid = (int) $cid;
+            $running = 0.0;
+            $lastZeroAt = null;
+            $dmCutoff = $dmCutoffByConsumer[$cid] ?? null;
+
+            foreach ($ledgers as $ledger) {
+                $running = ConsumerLedgerController::nextRunningBalance($running, $ledger);
+                $trans = strtoupper(trim((string) ($ledger->trans ?? '')));
+                if ($trans !== 'PAYMENT' || $running > 0.009) {
+                    continue;
+                }
+
+                $raw = $ledger->date ?? $ledger->txtime ?? $ledger->created_at;
+                if (! $raw) {
+                    continue;
+                }
+                try {
+                    $at = Carbon::parse($raw);
+                } catch (\Throwable $e) {
+                    continue;
+                }
+                if ($dmCutoff && $at->lt($dmCutoff)) {
+                    continue;
+                }
+                $lastZeroAt = $at;
+            }
+
+            if ($lastZeroAt !== null) {
+                $result[$cid] = $lastZeroAt;
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * @param  array<int, int>  $consumerZoneIds
+     * @param  array<int, int>  $latestDmIdByConsumer
+     * @param  array<int, Carbon>  $dmCutoffByConsumer
+     * @param  array<int, Carbon>  $clearedAtByConsumer
+     * @return array<int, array{billamount: float, others: float}>
+     */
+    private function billingCarryTotalsByConsumer(
+        array $consumerZoneIds,
+        array $latestDmIdByConsumer,
+        array $dmCutoffByConsumer,
+        array $clearedAtByConsumer
+    ): array {
+        $billingCarryByConsumer = [];
+        $rows = $this->billingCarryQuery($consumerZoneIds, $latestDmIdByConsumer, $dmCutoffByConsumer)
+            ->get($this->billingCarryDetailColumns());
+
+        foreach ($rows as $row) {
+            $cid = (int) $row->consumer_zone_id;
+            $clearedAt = $clearedAtByConsumer[$cid] ?? null;
+            if ($clearedAt !== null) {
+                $raw = $row->date ?? $row->txtime ?? $row->created_at;
+                if (! $raw) {
+                    continue;
+                }
+                try {
+                    if (! Carbon::parse($raw)->gt($clearedAt)) {
+                        continue;
+                    }
+                } catch (\Throwable $e) {
+                    continue;
+                }
+            }
+
+            if (! isset($billingCarryByConsumer[$cid])) {
+                $billingCarryByConsumer[$cid] = [
+                    'billamount' => 0.0,
+                    'others' => 0.0,
+                ];
+            }
+            $billingCarryByConsumer[$cid]['billamount'] = round(
+                $billingCarryByConsumer[$cid]['billamount'] + (float) ($row->billamount ?? 0),
+                2
+            );
+            $billingCarryByConsumer[$cid]['others'] = round(
+                $billingCarryByConsumer[$cid]['others'] + (float) ($row->others ?? 0),
+                2
+            );
+        }
+
+        return $billingCarryByConsumer;
+    }
+
+    /**
+     * PENALTY rows posted after a paid-to-zero cutoff (DM penalty was settled by the payoff).
+     *
+     * @param  array<int, int>  $consumerZoneIds
+     * @param  array<int, Carbon>  $clearedAtByConsumer
+     * @return array<int, float>
+     */
+    private function penaltyPostedAfterClearByConsumer(array $consumerZoneIds, array $clearedAtByConsumer): array
+    {
+        if ($consumerZoneIds === [] || $clearedAtByConsumer === []) {
+            return [];
+        }
+
+        $clearedIds = array_keys($clearedAtByConsumer);
+        $query = ConsumerLedger::query()
+            ->whereIn(mr_col('consumer_zone_id'), $clearedIds)
+            ->whereRaw("UPPER(TRIM(trans)) = 'PENALTY'");
+        ConsumerLedgerController::applyVisibleLedgerScope($query);
+        $rows = $query->get(['consumer_zone_id', 'penalty', 'debit', 'date', 'txtime', 'created_at']);
+
+        $result = [];
+        foreach ($rows as $row) {
+            $cid = (int) $row->consumer_zone_id;
+            $clearedAt = $clearedAtByConsumer[$cid] ?? null;
+            if ($clearedAt === null) {
+                continue;
+            }
+            $raw = $row->date ?? $row->txtime ?? $row->created_at;
+            if (! $raw) {
+                continue;
+            }
+            try {
+                if (! Carbon::parse($raw)->gt($clearedAt)) {
+                    continue;
+                }
+            } catch (\Throwable $e) {
+                continue;
+            }
+            $amt = (float) ($row->penalty ?? 0);
+            if ($amt <= 0.009) {
+                $amt = (float) ($row->debit ?? 0);
+            }
+            $result[$cid] = round(($result[$cid] ?? 0) + max(0.0, $amt), 2);
+        }
+
+        return $result;
     }
 
     /**
@@ -427,14 +627,20 @@ class LedgerDmComponentsService
     /**
      * @param  array<int, int>  $consumerZoneIds
      * @param  array<int, Carbon>  $dmCutoffByConsumer
+     * @param  array<int, int|string>  $exclusiveCutoffConsumerIds  For paid-to-zero cutoffs: exclude payments on/before cutoff
      * @return array<int, array{current_billing: float, current_mr: float, prio_years: float, current_arrears: float, current_penalty: float, mr_arrears: float}>
      */
-    private function paymentsAfterDmByConsumer(array $consumerZoneIds, array $dmCutoffByConsumer): array
-    {
+    private function paymentsAfterDmByConsumer(
+        array $consumerZoneIds,
+        array $dmCutoffByConsumer,
+        array $exclusiveCutoffConsumerIds = []
+    ): array {
         $paidByConsumer = [];
         if ($consumerZoneIds === [] || ! Schema::hasTable('consumer_payments')) {
             return $paidByConsumer;
         }
+
+        $exclusiveIds = array_map('intval', $exclusiveCutoffConsumerIds);
 
         $paymentQuery = ConsumerPayment::query()
             ->whereIn(ConsumerPayment::consumerZoneIdColumn(), $consumerZoneIds)
@@ -450,8 +656,18 @@ class LedgerDmComponentsService
             }
             $cutoff = $dmCutoffByConsumer[$cid] ?? null;
             $paidAt = $payment->paid_at ?? $payment->created_at;
-            if ($cutoff && $paidAt && Carbon::parse($paidAt)->lt($cutoff)) {
-                continue;
+            if ($cutoff && $paidAt) {
+                $paidAtCarbon = Carbon::parse($paidAt);
+                $exclusive = in_array($cid, $exclusiveIds, true);
+                // Paid-to-zero cutoff: exclude the clearing payment itself (compare by calendar date —
+                // paid_at often has a time later the same day as ledger date 00:00:00).
+                if ($exclusive) {
+                    if ($paidAtCarbon->toDateString() <= $cutoff->toDateString()) {
+                        continue;
+                    }
+                } elseif ($paidAtCarbon->lt($cutoff)) {
+                    continue;
+                }
             }
             if (! isset($paidByConsumer[$cid])) {
                 $paidByConsumer[$cid] = [
