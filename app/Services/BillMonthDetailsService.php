@@ -1762,7 +1762,10 @@ class BillMonthDetailsService
             $looksCollapsed = $prioYears <= 0.009
                 && $meterRentalArrears <= 0.009
                 && $currentArrears > 0.01;
-            $dm = app(LedgerDmComponentsService::class)->computeForConsumers([(int) $consumerZoneId]);
+            $dm = app(LedgerDmComponentsService::class)->computeForConsumers(
+                [(int) $consumerZoneId],
+                LedgerDmComponentsService::billYearFromDate($schedule?->bill_month)
+            );
             $dmRow = $dm[(int) $consumerZoneId] ?? null;
             if ($dmRow && ($looksCollapsed || ($prioYears <= 0.009 && (float) ($dmRow['prio_years'] ?? 0) > 0.009))) {
                 $currentArrears = round((float) ($dmRow['current_arrears'] ?? $currentArrears), 2);

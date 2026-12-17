@@ -274,7 +274,9 @@ class BillingProcessController extends Controller
         $data = [];
         $consumerIds = $consumers->pluck(mr_col('id'))->filter()->map(fn ($id) => (int) $id)->unique()->values()->all();
         $dmService = app(LedgerDmComponentsService::class);
-        $dmComponentsByConsumer = $dmService->computeForConsumers($consumerIds);
+        // Unpaid from earlier calendar years → Prior Years; same year as Bill Month → Arrears.
+        $billYear = LedgerDmComponentsService::billYearFromDate($billMonthYmd);
+        $dmComponentsByConsumer = $dmService->computeForConsumers($consumerIds, $billYear);
         $peeledByConsumer = $dmService->peelPostedCycleForConsumers($dmComponentsByConsumer, $billMonthYmd);
         $footerBalances = ConsumerLedgerController::computeAccountLedgerFooterBalancesBulk($consumerIds);
 
@@ -340,7 +342,8 @@ class BillingProcessController extends Controller
             (float) $components['prio_years'],
             $ledgerBalance,
             $postedCycleBill,
-            $postedCycleWmc
+            $postedCycleWmc,
+            true
         );
 
         $arrears = (float) $reconciled['current_arrears'];

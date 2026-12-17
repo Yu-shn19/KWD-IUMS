@@ -24,10 +24,13 @@ class LedgerDmComponentsService
     /**
      * Same Meter Rental Arrears figure used by Meter Reading Preparation.
      *
+     * When $billYear is given, unpaid DM arrears / BILLING dated before that year are
+     * Prior Years (prio_years); only the same year stays in Current Arrears.
+     *
      * @param  array<int, int>  $consumerZoneIds
      * @return array<int, array{current_arrears: float, penalty: float, others: float, prio_years: float}>
      */
-    public function computeForConsumers(array $consumerZoneIds): array
+    public function computeForConsumers(array $consumerZoneIds, ?int $billYear = null): array
     {
         $consumerZoneIds = array_values(array_filter(array_map('intval', $consumerZoneIds)));
         if ($consumerZoneIds === []) {
@@ -36,8 +39,25 @@ class LedgerDmComponentsService
 
         return $this->applyPaymentAndBillingCarryToDmComponents(
             $consumerZoneIds,
-            $this->getLedgerDmComponentsByConsumer($consumerZoneIds)
+            $this->getLedgerDmComponentsByConsumer($consumerZoneIds, $billYear),
+            $billYear
         );
+    }
+
+    /**
+     * Calendar year of a bill month / date string (null when unparseable).
+     */
+    public static function billYearFromDate(mixed $billMonth): ?int
+    {
+        if ($billMonth === null || $billMonth === '') {
+            return null;
+        }
+
+        try {
+            return (int) Carbon::parse($billMonth)->format('Y');
+        } catch (\Throwable $e) {
+            return null;
+        }
     }
 
     /**
@@ -94,7 +114,7 @@ class LedgerDmComponentsService
      * @param  array<int, int>  $consumerZoneIds
      * @return array<int, array{current_arrears: float, penalty: float, others: float, prio_years: float}>
      */
-    public function getLedgerDmComponentsByConsumer(array $consumerZoneIds): array
+    public function getLedgerDmComponentsByConsumer(array $consumerZoneIds, ?int $billYear = null): array
     {
         $consumerZoneIds = array_values(array_filter(array_map('intval', $consumerZoneIds)));
         if ($consumerZoneIds === []) {
@@ -110,18 +130,35 @@ class LedgerDmComponentsService
 
         ConsumerLedgerController::applyVisibleLedgerScope($query);
 
-        $currentArrearsSql = $hasCurrentArrears
-            ? "SUM(CASE WHEN UPPER(TRIM(trans)) = 'DM' THEN COALESCE(current_arrears, 0) ELSE 0 END)"
-            : '0';
+        $isDm = "UPPER(TRIM(trans)) = 'DM'";
+        $rowDate = 'COALESCE(date, txtime, created_at)';
+        $yearStart = $billYear !== null ? sprintf('%04d-01-01', $billYear) : null;
+        $splitByYear = $yearStart !== null && $hasCurrentArrears;
+
+        $currentArrearsBindings = [];
+        $priorArrearsBindings = [];
+        if ($splitByYear) {
+            // DM Current Arrears dated before the bill year → Prior Years.
+            $currentArrearsSql = "SUM(CASE WHEN {$isDm} AND NOT ({$rowDate} < ?) THEN COALESCE(current_arrears, 0) ELSE 0 END)";
+            $currentArrearsBindings = [$yearStart];
+            $priorArrearsSql = "SUM(CASE WHEN {$isDm} AND {$rowDate} < ? THEN COALESCE(current_arrears, 0) ELSE 0 END)";
+            $priorArrearsBindings = [$yearStart];
+        } else {
+            $currentArrearsSql = $hasCurrentArrears
+                ? "SUM(CASE WHEN {$isDm} THEN COALESCE(current_arrears, 0) ELSE 0 END)"
+                : '0';
+            $priorArrearsSql = '0';
+        }
         $prioYearsSql = $hasPrioYears
-            ? "SUM(CASE WHEN UPPER(TRIM(trans)) = 'DM' THEN COALESCE(prio_years, 0) ELSE 0 END)"
+            ? "SUM(CASE WHEN {$isDm} THEN COALESCE(prio_years, 0) ELSE 0 END)"
             : '0';
-        $othersSql = "SUM(CASE WHEN UPPER(TRIM(trans)) = 'DM' THEN COALESCE(others, 0) ELSE 0 END)";
+        $othersSql = "SUM(CASE WHEN {$isDm} THEN COALESCE(others, 0) ELSE 0 END)";
         $penaltySql = 'SUM(COALESCE(penalty, 0))';
 
         $rows = $query
             ->selectRaw('consumer_zone_id')
-            ->selectRaw("{$currentArrearsSql} as current_arrears")
+            ->selectRaw("{$currentArrearsSql} as current_arrears", $currentArrearsBindings)
+            ->selectRaw("{$priorArrearsSql} as prior_year_arrears", $priorArrearsBindings)
             ->selectRaw("{$penaltySql} as penalty")
             ->selectRaw("{$othersSql} as others")
             ->selectRaw("{$prioYearsSql} as prio_years")
@@ -130,11 +167,15 @@ class LedgerDmComponentsService
 
         $result = [];
         foreach ($rows as $row) {
+            $priorYearArrears = round((float) ($row->prior_year_arrears ?? 0), 2);
             $result[(int) $row->consumer_zone_id] = [
                 'current_arrears' => round((float) ($row->current_arrears ?? 0), 2),
                 'penalty' => round((float) ($row->penalty ?? 0), 2),
                 'others' => round((float) ($row->others ?? 0), 2),
-                'prio_years' => round((float) ($row->prio_years ?? 0), 2),
+                // Stored PY + DM arrears from earlier years.
+                'prio_years' => round((float) ($row->prio_years ?? 0) + $priorYearArrears, 2),
+                // Part of prio_years that came from earlier-year DM arrears (for payment allocation).
+                'prior_year_arrears' => $priorYearArrears,
             ];
         }
 
@@ -153,7 +194,7 @@ class LedgerDmComponentsService
      * @param  array<int, array{current_arrears: float, penalty: float, others: float, prio_years: float}>  $dmByConsumer
      * @return array<int, array{current_arrears: float, penalty: float, others: float, prio_years: float}>
      */
-    public function applyPaymentAndBillingCarryToDmComponents(array $consumerZoneIds, array $dmByConsumer): array
+    public function applyPaymentAndBillingCarryToDmComponents(array $consumerZoneIds, array $dmByConsumer, ?int $billYear = null): array
     {
         $consumerZoneIds = array_values(array_filter(array_map('intval', $consumerZoneIds)));
         if ($consumerZoneIds === []) {
@@ -169,13 +210,15 @@ class LedgerDmComponentsService
             $consumerZoneIds,
             $latestDmIdByConsumer,
             $dmCutoffByConsumer,
-            $clearedAtByConsumer
+            $clearedAtByConsumer,
+            $billYear
         );
 
         $paidByConsumer = $this->paymentsAfterDmByConsumer(
             $consumerZoneIds,
             $this->effectivePaymentCutoffs($dmCutoffByConsumer, $clearedAtByConsumer),
-            array_keys($clearedAtByConsumer)
+            array_keys($clearedAtByConsumer),
+            $billYear
         );
 
         $penaltyAfterClearByConsumer = $this->penaltyPostedAfterClearByConsumer(
@@ -210,10 +253,20 @@ class LedgerDmComponentsService
             ];
             $billing = $billingCarryByConsumer[$cid] ?? [
                 'billamount' => 0.0,
+                'prior_billamount' => 0.0,
                 'others' => 0.0,
             ];
 
-            $unpaidCurrentBill = round(max(0.0, $billing['billamount'] - ($paid['current_billing'] ?? 0)), 2);
+            if ($billYear !== null) {
+                $yearSplit = $this->splitOutstandingByBillYear($dm, $billing, $paid);
+                $unpaidCurrentBill = 0.0;
+                $dm['prio_years'] = $yearSplit['prio_years'];
+                $dm['current_arrears'] = $yearSplit['current_arrears'];
+                $paid['prio_years'] = 0.0;
+                $paid['current_arrears'] = 0.0;
+            } else {
+                $unpaidCurrentBill = round(max(0.0, $billing['billamount'] - ($paid['current_billing'] ?? 0)), 2);
+            }
 
             // FIFO for Meter Rental: apply current_mr + mr_arrears to DM Others first,
             // then remainder to unpaid BILLING WMC (avoids leftover mr_arrears being discarded
@@ -234,6 +287,62 @@ class LedgerDmComponentsService
         }
 
         return $dmByConsumer;
+    }
+
+    /**
+     * Split unpaid DM arrears + BILLING into Prior Years (earlier calendar years) and
+     * Current Arrears (same year as the bill month), after payments.
+     *
+     * Payments dated before the bill year settle earlier-year items first; payments in the
+     * bill year settle same-year items first and any excess spills into earlier years.
+     * Paid prio_years that exceeds stored PY spills into reclassified earlier-year arrears / billing.
+     *
+     * @param  array<string, mixed>  $dm
+     * @param  array<string, mixed>  $billing
+     * @param  array<string, mixed>  $paid
+     * @return array{prio_years: float, current_arrears: float}
+     */
+    private function splitOutstandingByBillYear(array $dm, array $billing, array $paid): array
+    {
+        $dmPrioTotal = (float) ($dm['prio_years'] ?? 0);
+        $dmArrearsPrior = min($dmPrioTotal, max(0.0, (float) ($dm['prior_year_arrears'] ?? 0)));
+        $storedPy = max(0.0, $dmPrioTotal - $dmArrearsPrior);
+        $dmArrearsCurrent = max(0.0, (float) ($dm['current_arrears'] ?? 0));
+
+        $billingTotal = max(0.0, (float) ($billing['billamount'] ?? 0));
+        $billingPrior = min($billingTotal, max(0.0, (float) ($billing['prior_billamount'] ?? 0)));
+        $billingCurrent = max(0.0, $billingTotal - $billingPrior);
+
+        $paidPy = max(0.0, (float) ($paid['prio_years'] ?? 0));
+        $paidCb = max(0.0, (float) ($paid['current_billing'] ?? 0));
+        $paidCa = max(0.0, (float) ($paid['current_arrears'] ?? 0));
+        $paidCbBefore = min($paidCb, max(0.0, (float) ($paid['before_year_current_billing'] ?? 0)));
+        $paidCaBefore = min($paidCa, max(0.0, (float) ($paid['before_year_current_arrears'] ?? 0)));
+        $paidCbIn = $paidCb - $paidCbBefore;
+        $paidCaIn = $paidCa - $paidCaBefore;
+
+        // Billing: pre-year payments hit earlier-year bills; in-year payments hit same-year first.
+        $billingPriorLeft = max(0.0, $billingPrior - $paidCbBefore);
+        $billingCurrentLeft = max(0.0, $billingCurrent - $paidCbIn);
+        $billingPriorLeft = max(0.0, $billingPriorLeft - max(0.0, $paidCbIn - $billingCurrent));
+
+        // DM arrears: same rule.
+        $arrearsPriorLeft = max(0.0, $dmArrearsPrior - $paidCaBefore);
+        $arrearsCurrentLeft = max(0.0, $dmArrearsCurrent - $paidCaIn);
+        $arrearsPriorLeft = max(0.0, $arrearsPriorLeft - max(0.0, $paidCaIn - $dmArrearsCurrent));
+
+        // Stored PY first; extra PY payments clear reclassified earlier-year arrears / billing.
+        $pyLeft = max(0.0, $storedPy - $paidPy);
+        $excessPy = max(0.0, $paidPy - $storedPy);
+        $takeArrears = min($arrearsPriorLeft, $excessPy);
+        $arrearsPriorLeft -= $takeArrears;
+        $excessPy -= $takeArrears;
+        $billingPriorLeft = max(0.0, $billingPriorLeft - $excessPy);
+
+        return [
+            'prio_years' => round($pyLeft + $arrearsPriorLeft + $billingPriorLeft, 2),
+            'current_arrears' => round($arrearsCurrentLeft + $billingCurrentLeft, 2),
+        ];
     }
 
     /**
@@ -325,13 +434,14 @@ class LedgerDmComponentsService
      * @param  array<int, int>  $latestDmIdByConsumer
      * @param  array<int, Carbon>  $dmCutoffByConsumer
      * @param  array<int, Carbon>  $clearedAtByConsumer
-     * @return array<int, array{billamount: float, others: float}>
+     * @return array<int, array{billamount: float, prior_billamount: float, others: float}>
      */
     private function billingCarryTotalsByConsumer(
         array $consumerZoneIds,
         array $latestDmIdByConsumer,
         array $dmCutoffByConsumer,
-        array $clearedAtByConsumer
+        array $clearedAtByConsumer,
+        ?int $billYear = null
     ): array {
         $billingCarryByConsumer = [];
         $rows = $this->billingCarryQuery($consumerZoneIds, $latestDmIdByConsumer, $dmCutoffByConsumer)
@@ -357,6 +467,7 @@ class LedgerDmComponentsService
             if (! isset($billingCarryByConsumer[$cid])) {
                 $billingCarryByConsumer[$cid] = [
                     'billamount' => 0.0,
+                    'prior_billamount' => 0.0,
                     'others' => 0.0,
                 ];
             }
@@ -364,6 +475,12 @@ class LedgerDmComponentsService
                 $billingCarryByConsumer[$cid]['billamount'] + (float) ($row->billamount ?? 0),
                 2
             );
+            if ($billYear !== null && $this->ledgerRowIsBeforeYear($row, $billYear)) {
+                $billingCarryByConsumer[$cid]['prior_billamount'] = round(
+                    $billingCarryByConsumer[$cid]['prior_billamount'] + (float) ($row->billamount ?? 0),
+                    2
+                );
+            }
             $billingCarryByConsumer[$cid]['others'] = round(
                 $billingCarryByConsumer[$cid]['others'] + (float) ($row->others ?? 0),
                 2
@@ -371,6 +488,23 @@ class LedgerDmComponentsService
         }
 
         return $billingCarryByConsumer;
+    }
+
+    /**
+     * True when the ledger row's date falls in a calendar year before $year.
+     */
+    private function ledgerRowIsBeforeYear(object $row, int $year): bool
+    {
+        $raw = $row->date ?? $row->txtime ?? $row->created_at ?? null;
+        if (! $raw) {
+            return false;
+        }
+
+        try {
+            return (int) Carbon::parse($raw)->format('Y') < $year;
+        } catch (\Throwable $e) {
+            return false;
+        }
     }
 
     /**
@@ -454,6 +588,7 @@ class LedgerDmComponentsService
 
         try {
             $cycleYm = Carbon::parse($billMonthYmd)->format('Y-m');
+            $billYear = (int) Carbon::parse($billMonthYmd)->format('Y');
         } catch (\Throwable $e) {
             return $result;
         }
@@ -466,8 +601,8 @@ class LedgerDmComponentsService
             $rowsByConsumer[(int) $row->consumer_zone_id][] = $row;
         }
 
-        $dmBase = $this->getLedgerDmComponentsByConsumer($consumerZoneIds);
-        $paidByConsumer = $this->paymentsAfterDmByConsumer($consumerZoneIds, $dmContext['cutoffs']);
+        $dmBase = $this->getLedgerDmComponentsByConsumer($consumerZoneIds, $billYear);
+        $paidByConsumer = $this->paymentsAfterDmByConsumer($consumerZoneIds, $dmContext['cutoffs'], [], $billYear);
 
         foreach ($result as $cid => $components) {
             $priorBill = 0.0;
@@ -482,7 +617,10 @@ class LedgerDmComponentsService
                     $cycleBill += $bill;
                     $cycleWmc += $wmc;
                 } else {
-                    $priorBill += $bill;
+                    // Earlier-year billing is Prior Years, not Current Arrears.
+                    if (! $this->ledgerRowIsBeforeYear($row, $billYear)) {
+                        $priorBill += $bill;
+                    }
                     $priorWmc += $wmc;
                 }
             }
@@ -495,9 +633,13 @@ class LedgerDmComponentsService
             }
 
             $paid = $paidByConsumer[$cid] ?? [];
+            $paidArrearsInYear = max(
+                0.0,
+                (float) ($paid['current_arrears'] ?? 0) - (float) ($paid['before_year_current_arrears'] ?? 0)
+            );
             $dmNetArrears = round(max(
                 0.0,
-                (float) ($dmBase[$cid]['current_arrears'] ?? 0) - (float) ($paid['current_arrears'] ?? 0)
+                (float) ($dmBase[$cid]['current_arrears'] ?? 0) - $paidArrearsInYear
             ), 2);
             $dmNetOthers = round(max(
                 0.0,
@@ -642,7 +784,8 @@ class LedgerDmComponentsService
     private function paymentsAfterDmByConsumer(
         array $consumerZoneIds,
         array $dmCutoffByConsumer,
-        array $exclusiveCutoffConsumerIds = []
+        array $exclusiveCutoffConsumerIds = [],
+        ?int $billYear = null
     ): array {
         $paidByConsumer = [];
         if ($consumerZoneIds === [] || ! Schema::hasTable('consumer_payments')) {
@@ -694,6 +837,15 @@ class LedgerDmComponentsService
             $paidByConsumer[$cid]['current_arrears'] += (float) ($payment->current_arrears ?? 0);
             $paidByConsumer[$cid]['current_penalty'] += (float) ($payment->current_penalty ?? 0);
             $paidByConsumer[$cid]['mr_arrears'] += (float) ($payment->mr_arrears ?? 0);
+
+            if ($billYear !== null) {
+                $paidByConsumer[$cid]['before_year_current_billing'] ??= 0.0;
+                $paidByConsumer[$cid]['before_year_current_arrears'] ??= 0.0;
+                if ($paidAt && (int) Carbon::parse($paidAt)->format('Y') < $billYear) {
+                    $paidByConsumer[$cid]['before_year_current_billing'] += (float) ($payment->current_billing ?? 0);
+                    $paidByConsumer[$cid]['before_year_current_arrears'] += (float) ($payment->current_arrears ?? 0);
+                }
+            }
         }
 
         return $paidByConsumer;
@@ -712,7 +864,8 @@ class LedgerDmComponentsService
         float $prioYears,
         float $ledgerBalance,
         float $currentBill = 0.0,
-        float $currentMeterRental = 0.0
+        float $currentMeterRental = 0.0,
+        bool $shortfallToPriorYears = false
     ): array {
         $buckets = [
             'prio_years' => round(max(0.0, $prioYears), 2),
@@ -738,7 +891,11 @@ class LedgerDmComponentsService
         if ($sum > $target + 0.009) {
             $excess = round($sum - $target, 2);
             // Reduce current bill first, then arrears — keep PY / penalty / MR as long as possible.
-            foreach (['current_billing', 'current_arrears', 'others', 'prio_years', 'current_meter_rental', 'penalty'] as $key) {
+            // Year-aware mode: earlier-year debt is the stale bucket, so trim PY before Meter Rental Arrears.
+            $trimOrder = $shortfallToPriorYears
+                ? ['current_billing', 'current_arrears', 'prio_years', 'others', 'current_meter_rental', 'penalty']
+                : ['current_billing', 'current_arrears', 'others', 'prio_years', 'current_meter_rental', 'penalty'];
+            foreach ($trimOrder as $key) {
                 if ($excess <= 0.009) {
                     break;
                 }
@@ -748,7 +905,13 @@ class LedgerDmComponentsService
             }
         } elseif ($sum + 0.009 < $target) {
             // Shortfall goes to Arrears only (does not wipe other lines).
-            $buckets['current_arrears'] = round($buckets['current_arrears'] + ($target - $sum), 2);
+            // Year-aware mode: with no same-year arrears, the untracked balance is from earlier years → Prior Years.
+            $shortfall = round($target - $sum, 2);
+            if ($shortfallToPriorYears && $buckets['current_arrears'] <= 0.009) {
+                $buckets['prio_years'] = round($buckets['prio_years'] + $shortfall, 2);
+            } else {
+                $buckets['current_arrears'] = round($buckets['current_arrears'] + $shortfall, 2);
+            }
         }
 
         return [

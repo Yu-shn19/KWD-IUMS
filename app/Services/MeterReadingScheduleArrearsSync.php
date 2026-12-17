@@ -75,6 +75,41 @@ class MeterReadingScheduleArrearsSync
     }
 
     /**
+     * Prior Years portion of the collapsed outstanding (calendar years before the schedule's bill month).
+     */
+    private static function targetPriorYears(
+        MeterReadingSchedule $schedule,
+        float $ledgerBalance,
+        float $currentBill,
+        float $targetArrears
+    ): float {
+        $consumerZoneId = (int) ($schedule->consumer_zone_id ?? 0);
+        $billYear = LedgerDmComponentsService::billYearFromDate($schedule->bill_month ?? null);
+        if ($consumerZoneId <= 0 || $billYear === null || $targetArrears <= 0.009 || $ledgerBalance <= 0.009) {
+            return 0.0;
+        }
+
+        $service = app(LedgerDmComponentsService::class);
+        $components = $service->computeForConsumers([$consumerZoneId], $billYear)[$consumerZoneId] ?? null;
+        if ($components === null) {
+            return 0.0;
+        }
+
+        $reconciled = $service->reconcileOutstandingToLedgerBalance(
+            (float) $components['current_arrears'],
+            (float) $components['penalty'],
+            (float) $components['others'],
+            (float) $components['prio_years'],
+            $ledgerBalance,
+            $currentBill,
+            0.0,
+            true
+        );
+
+        return round(min($targetArrears, max(0.0, (float) $reconciled['prio_years'])), 2);
+    }
+
+    /**
      * Recompute arrears from ledger footer Current Balance (prep/assign collapse pattern).
      * total_amount = current_billing + arrears.
      */
@@ -98,22 +133,26 @@ class MeterReadingScheduleArrearsSync
         $targetTotal = round($currentBill + $targetArrears, 2);
         $storedTotal = round((float) ($schedule->total_amount ?? 0), 2);
 
+        // Earlier-year unpaid stays in Prior Years; only same-year unpaid is Arrears.
+        $targetPrior = self::targetPriorYears($schedule, $ledgerBalance, $currentBill, $targetArrears);
+        $targetCurrentArrears = round($targetArrears - $targetPrior, 2);
+
         if (
             abs($storedOutstanding - $targetArrears) <= 0.02
             && abs($storedTotal - $targetTotal) <= 0.02
-            && abs($storedArrears - $targetArrears) <= 0.02
+            && abs($storedArrears - $targetCurrentArrears) <= 0.02
             && abs($storedPenalty) <= 0.02
             && abs($storedMr) <= 0.02
-            && abs($storedPrior) <= 0.02
+            && abs($storedPrior - $targetPrior) <= 0.02
         ) {
             return false;
         }
 
         $schedule->update(MeterReadingSchedule::filterTableAttributes([
-            'arrears' => $targetArrears,
+            'arrears' => $targetCurrentArrears,
             'penalty' => 0,
             'meter_rental_arrears' => 0,
-            'prior_years' => 0,
+            'prior_years' => $targetPrior,
             'total_amount' => $targetTotal,
         ]));
 
