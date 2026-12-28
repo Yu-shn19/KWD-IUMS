@@ -2493,8 +2493,73 @@ class BillingProcessController extends Controller
     }
 
     /**
+     * Payments posted after this bill and tagged to an older schedule.
+     * Those credits lower the account balance without paying this period's water bill.
+     */
+    private static function creditsAppliedToOlderBillsAfterSchedule(int $scheduleId): float
+    {
+        if ($scheduleId <= 0) {
+            return 0.0;
+        }
+
+        $billing = ConsumerLedger::query()
+            ->where(mr_col('schedule_id'), $scheduleId)
+            ->whereIn(mr_col('trans'), ['BILLING', 'BILL'])
+            ->orderBy(mr_col('id'), 'asc')
+            ->first();
+
+        if (!$billing) {
+            return 0.0;
+        }
+
+        $thisReadingIds = DownloadedReading::query()
+            ->where(mr_col('schedule_id'), $scheduleId)
+            ->pluck(mr_col('id'))
+            ->map(fn ($id) => (int) $id)
+            ->all();
+        if (!empty($billing->downloaded_reading_id)) {
+            $thisReadingIds[] = (int) $billing->downloaded_reading_id;
+            $thisReadingIds = array_values(array_unique($thisReadingIds));
+        }
+
+        $rows = ConsumerLedger::query()
+            ->where(mr_col('consumer_zone_id'), $billing->consumer_zone_id)
+            ->where(mr_col('id'), '>', $billing->id)
+            ->whereRaw("UPPER(TRIM(trans)) = 'PAYMENT'")
+            ->get([
+                mr_col('schedule_id'),
+                mr_col('downloaded_reading_id'),
+                mr_col('credit'),
+            ]);
+
+        $total = 0.0;
+        foreach ($rows as $row) {
+            $credit = round(max(0.0, (float) ($row->credit ?? 0)), 2);
+            if ($credit <= 0.009) {
+                continue;
+            }
+
+            $rowSchedule = (int) ($row->schedule_id ?? 0);
+            $rowReading = (int) ($row->downloaded_reading_id ?? 0);
+            $taggedToThisBill = ($rowSchedule > 0 && $rowSchedule === $scheduleId)
+                || ($rowReading > 0 && in_array($rowReading, $thisReadingIds, true));
+            $taggedToOlderBill = ($rowSchedule > 0 && $rowSchedule !== $scheduleId)
+                || ($rowReading > 0 && !in_array($rowReading, $thisReadingIds, true));
+
+            if ($taggedToThisBill || !$taggedToOlderBill) {
+                continue;
+            }
+
+            $total += $credit;
+        }
+
+        return round($total, 2);
+    }
+
+    /**
      * Penalty applies only while this period's water bill still has a balance.
      * Water maintenance (typically 20.00) left on the account is not that balance.
+     * A later payment tagged to an older bill does not clear this period's water charge.
      */
     public static function currentBillIsUnpaid(
         float $currentBill,
@@ -2522,7 +2587,10 @@ class BillingProcessController extends Controller
         }
 
         $prior = round(max(0.0, $arrearsBeforeBill), 2);
-        $stillFromThisBill = round($remaining - $prior, 2);
+        $appliedToOlderBills = $scheduleId
+            ? min($prior, self::creditsAppliedToOlderBillsAfterSchedule((int) $scheduleId))
+            : 0.0;
+        $stillFromThisBill = round($remaining - ($prior - $appliedToOlderBills), 2);
         $wmc = round(max(self::WMC_PER_MONTH, $waterMaintenance), 2);
         if ($stillFromThisBill <= $wmc + 0.009) {
             return false;
