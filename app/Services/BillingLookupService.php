@@ -903,29 +903,27 @@ class BillingLookupService
         }
         $meterRentalArrears = round((float) ($schedule?->meter_rental_arrears ?? 0), 2);
 
-        // Schedule may have been collapsed into a single Arrears total — restore DM breakdown.
+        // Prefer ledger-walk outstanding (applies each receipt’s current_penalty / mr_arrears /
+        // current_arrears lines, including the last payment) over collapsed schedule totals.
+        $usedLedgerWalkBreakdown = false;
         if ($consumer) {
-            $looksCollapsed = $prioYears <= 0.009
-                && $meterRentalArrears <= 0.009
-                && $currentArrears > 0.01;
             $dm = app(LedgerDmComponentsService::class)->computeForConsumers([(int) $consumer->id]);
             $dmRow = $dm[(int) $consumer->id] ?? null;
-            if ($dmRow && ($looksCollapsed || ($prioYears <= 0.009 && (float) ($dmRow['prio_years'] ?? 0) > 0.009))) {
-                $currentArrears = round((float) ($dmRow['current_arrears'] ?? $currentArrears), 2);
-                $prioYears = round((float) ($dmRow['prio_years'] ?? $prioYears), 2);
-                $meterRentalArrears = round((float) ($dmRow['others'] ?? $meterRentalArrears), 2);
-                if ((float) ($dmRow['penalty'] ?? 0) > $penalty) {
-                    $penalty = round((float) $dmRow['penalty'], 2);
-                }
-                // Current bill / Current MR are shown separately — peel them out of DM carry.
+            if ($dmRow) {
+                $currentArrears = round((float) ($dmRow['current_arrears'] ?? 0), 2);
+                $prioYears = round((float) ($dmRow['prio_years'] ?? 0), 2);
+                $meterRentalArrears = round((float) ($dmRow['others'] ?? 0), 2);
+                $penalty = round((float) ($dmRow['penalty'] ?? 0), 2);
+                // Current bill / Current MR are shown separately — peel them out of carry.
                 if ($currentBill > 0.009) {
-                    $peel = min($currentArrears, $currentBill);
+                    $peel = min(max(0.0, $currentArrears), $currentBill);
                     $currentArrears = round($currentArrears - $peel, 2);
                 }
                 if ($currentMeterRental > 0.009) {
                     $peel = min($meterRentalArrears, $currentMeterRental);
                     $meterRentalArrears = round($meterRentalArrears - $peel, 2);
                 }
+                $usedLedgerWalkBreakdown = true;
             }
         }
 
@@ -935,7 +933,7 @@ class BillingLookupService
         }
 
         $skipPaidSubtract = ($state->orNumberInput !== '' && $state->orLookupPayment);
-        $paid = (!$skipPaidSubtract && $consumer)
+        $paid = (!$skipPaidSubtract && $consumer && ! $usedLedgerWalkBreakdown)
             ? ConsumerPayment::summedBreakdownForConsumer(
                 (int) $consumer->id,
                 $schedule?->created_at ? Carbon::parse($schedule->created_at) : ($state->billMonthDate?->copy()->startOfMonth())
@@ -964,17 +962,19 @@ class BillingLookupService
                 $currentBill = round(max(0.0, $currentBill - ($breakdownTotal - $ledgerBalance)), 2);
             }
 
-            $currentBill = round(max(0.0, $currentBill - ($paid['current_billing'] ?? 0)), 2);
-            $currentMeterRental = round(max(0.0, $currentMeterRental - ($paid['current_mr'] ?? 0)), 2);
-            $prioYears = round(max(0.0, $prioYears - ($paid['prio_years'] ?? 0)), 2);
-            $currentArrears = round(max(0.0, $currentArrears - ($paid['current_arrears'] ?? 0)), 2);
-            $meterRentalArrears = round(max(0.0, $meterRentalArrears - ($paid['mr_arrears'] ?? 0)), 2);
-            if ($consumer) {
-                // Past (schedule/DM) + current posted surcharge — do not leave past penalty in arrears.
-                $penalty = app(LedgerDmComponentsService::class)->unpaidPenaltyForPaymentBreakdown(
-                    (int) $consumer->id,
-                    $penalty
-                );
+            if (! $usedLedgerWalkBreakdown) {
+                $currentBill = round(max(0.0, $currentBill - ($paid['current_billing'] ?? 0)), 2);
+                $currentMeterRental = round(max(0.0, $currentMeterRental - ($paid['current_mr'] ?? 0)), 2);
+                $prioYears = round(max(0.0, $prioYears - ($paid['prio_years'] ?? 0)), 2);
+                $currentArrears = round(max(0.0, $currentArrears - ($paid['current_arrears'] ?? 0)), 2);
+                $meterRentalArrears = round(max(0.0, $meterRentalArrears - ($paid['mr_arrears'] ?? 0)), 2);
+                if ($consumer) {
+                    // Past (schedule/DM) + current posted surcharge — do not leave past penalty in arrears.
+                    $penalty = app(LedgerDmComponentsService::class)->unpaidPenaltyForPaymentBreakdown(
+                        (int) $consumer->id,
+                        $penalty
+                    );
+                }
             }
             if ($ledgerBalance !== null && !$skipPaidSubtract) {
                 [$currentBill, $currentMeterRental, $prioYears, $currentArrears, $penalty, $meterRentalArrears] =

@@ -22,6 +22,7 @@ use App\Imports\DmLedgerImport;
 use App\Services\ConsumerMasterListService;
 use App\Services\DownloadedReadingPaymentService;
 use App\Services\LedgerDmComponentsService;
+use App\Services\MeterReadingScheduleArrearsSync;
 use App\Support\SundryLedgerRemarks;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Collection;
@@ -5240,6 +5241,8 @@ class BillingProcessController extends Controller
 
                 if ($deletedLedgerRows > 0 && $orphanConsumerId > 0) {
                     $this->recalculateConsumerLedgerBalances($orphanConsumerId);
+                    MeterReadingScheduleArrearsSync::refreshForConsumer($orphanConsumerId);
+                    MeterReadingScheduleArrearsSync::restoreOpenReadingPenalty($orphanConsumerId);
                 }
 
                 if ($deletedLedgerRows > 0 || $deletedOrphanLroRows > 0) {
@@ -5268,6 +5271,8 @@ class BillingProcessController extends Controller
 
             if ($consumerZoneId > 0) {
                 $this->recalculateConsumerLedgerBalances($consumerZoneId);
+                MeterReadingScheduleArrearsSync::refreshForConsumer($consumerZoneId);
+                MeterReadingScheduleArrearsSync::restoreOpenReadingPenalty($consumerZoneId);
             }
 
             return response()->json([

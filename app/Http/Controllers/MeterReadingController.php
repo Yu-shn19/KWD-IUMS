@@ -1081,73 +1081,16 @@ class MeterReadingController extends Controller
         $accountNo = trim((string) $validated['account_no']);
 
         try {
-            $schedule = MeterReadingSchedule::with('consumerZone')->find($scheduleId);
-            if (!$schedule) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Meter reading schedule not found.',
-                ], 404);
-            }
-
-            $normalizedAccount = str_replace('-', '', $accountNo);
-            $upperAccount = strtoupper($accountNo);
-
-            $consumerMatches = $schedule->consumer_zone_id
-                && ConsumerZone::query()->where(mr_col('id'), $schedule->consumer_zone_id)
-                    ->where(function ($q) use ($accountNo, $normalizedAccount, $upperAccount) {
-                        $q->where(mr_col('account_no'), $accountNo)
-                            ->orWhereRaw("REPLACE(account_no, '-', '') = ?", [$normalizedAccount])
-                            ->orWhereRaw("UPPER(TRIM(account_no)) = ?", [$upperAccount]);
-                    })
-                    ->exists();
-
-            if (!$consumerMatches) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Account number does not match the schedule.',
-                ], 422);
-            }
-
-            $consumerZoneId = $schedule->consumer_zone_id ? (int) $schedule->consumer_zone_id : null;
-            $zone = $schedule->zone;
-            $billMonth = $schedule->bill_month;
-            $accountNumber = $schedule->account_number ?? $accountNo;
-            $deletedBillingLedgers = 0;
-
-            DB::transaction(function () use ($schedule, $scheduleId, $consumerZoneId, &$deletedBillingLedgers) {
-                // 1. BILL/BILLING ledger rows for this schedule only (not PAYMENT/PENALTY/other).
-                $ledgerQuery = ConsumerLedger::query()
-                    ->where(mr_col('schedule_id'), $scheduleId)
-                    ->whereIn(mr_col('trans'), ['BILLING', 'BILL']);
-
-                if ($consumerZoneId) {
-                    $ledgerQuery->where(mr_col('consumer_zone_id'), $consumerZoneId);
-                }
-
-                $deletedBillingLedgers = $ledgerQuery->delete();
-
-                // 2. Query-builder delete ? skips Penalty Eloquent deleting hook (RESTRICT on schedule_id).
-                Penalty::query()->where('schedule_id', $scheduleId)->delete();
-
-                // 3. Schedule delete cascades downloaded_readings; leftover ledger FKs are nulled.
-                $schedule->delete();
-
-                // 4. Recalculate remaining balances for this consumer only.
-                if ($consumerZoneId) {
-                    $this->recalculateConsumerLedgerBalances($consumerZoneId);
-                }
-            });
-
-            Log::info('Meter reading schedule deleted', [
-                'schedule_id' => $scheduleId,
-                'account_number' => $accountNumber,
-                'zone' => $zone,
-                'bill_month' => $billMonth instanceof \DateTimeInterface
-                    ? $billMonth->format('Y-m-d')
-                    : $billMonth,
-                'deleted_billing_ledgers' => $deletedBillingLedgers,
-                'user' => optional(Auth::user())->name,
+            $result = $this->deleteSchedulesByItems([
+                ['schedule_id' => $scheduleId, 'account_no' => $accountNo],
             ]);
+
+            if (!$result['success']) {
+                return response()->json([
+                    'success' => false,
+                    'message' => $result['message'],
+                ], $result['status']);
+            }
 
             return response()->json([
                 'success' => true,
@@ -1166,6 +1109,176 @@ class MeterReadingController extends Controller
                 'message' => 'Failed to delete schedule.',
             ], 500);
         }
+    }
+
+    /**
+     * Bulk-delete meter reading schedules from Download Reading (View Routes).
+     * Same cleanup as single delete: BILL/BILLING ledgers, penalties, schedule row.
+     */
+    public function deleteSchedules(Request $request)
+    {
+        $validated = $request->validate([
+            'items' => 'required|array|min:1|max:500',
+            'items.*.schedule_id' => 'required|integer|exists:meter_reading_schedules,id',
+            'items.*.account_no' => 'required|string',
+        ]);
+
+        $items = collect($validated['items'])
+            ->map(function ($item) {
+                return [
+                    'schedule_id' => (int) $item['schedule_id'],
+                    'account_no' => trim((string) $item['account_no']),
+                ];
+            })
+            ->unique('schedule_id')
+            ->values()
+            ->all();
+
+        try {
+            $result = $this->deleteSchedulesByItems($items);
+
+            if (!$result['success']) {
+                return response()->json([
+                    'success' => false,
+                    'message' => $result['message'],
+                ], $result['status']);
+            }
+
+            $deletedCount = (int) ($result['deleted_count'] ?? 0);
+
+            return response()->json([
+                'success' => true,
+                'message' => $deletedCount === 1
+                    ? 'Schedule deleted successfully.'
+                    : "Successfully deleted {$deletedCount} schedule(s).",
+                'deleted_count' => $deletedCount,
+                'schedule_ids' => $result['schedule_ids'] ?? [],
+            ]);
+        } catch (Throwable $e) {
+            Log::error('deleteSchedules failed: ' . $e->getMessage(), [
+                'item_count' => count($items),
+                'trace' => $e->getTraceAsString(),
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to delete schedules.',
+            ], 500);
+        }
+    }
+
+    /**
+     * Delete one or more schedules after verifying each account_no matches.
+     *
+     * @param  array<int, array{schedule_id: int, account_no: string}>  $items
+     * @return array{success: bool, message?: string, status?: int, deleted_count?: int, schedule_ids?: int[]}
+     */
+    protected function deleteSchedulesByItems(array $items): array
+    {
+        if ($items === []) {
+            return [
+                'success' => false,
+                'message' => 'No schedules selected.',
+                'status' => 422,
+            ];
+        }
+
+        $scheduleIds = array_column($items, 'schedule_id');
+        $schedules = MeterReadingSchedule::with('consumerZone')
+            ->whereIn(mr_col('id'), $scheduleIds)
+            ->get()
+            ->keyBy(fn ($s) => (int) $s->id);
+
+        $resolved = [];
+        foreach ($items as $item) {
+            $scheduleId = (int) $item['schedule_id'];
+            $accountNo = trim((string) $item['account_no']);
+            $schedule = $schedules->get($scheduleId);
+
+            if (!$schedule) {
+                return [
+                    'success' => false,
+                    'message' => "Meter reading schedule #{$scheduleId} not found.",
+                    'status' => 404,
+                ];
+            }
+
+            if (!$this->scheduleAccountMatches($schedule, $accountNo)) {
+                return [
+                    'success' => false,
+                    'message' => "Account number does not match schedule #{$scheduleId}.",
+                    'status' => 422,
+                ];
+            }
+
+            $resolved[] = $schedule;
+        }
+
+        $deletedBillingLedgers = 0;
+        $consumerZoneIds = [];
+        $deletedIds = [];
+
+        DB::transaction(function () use ($resolved, &$deletedBillingLedgers, &$consumerZoneIds, &$deletedIds) {
+            foreach ($resolved as $schedule) {
+                $scheduleId = (int) $schedule->id;
+                $consumerZoneId = $schedule->consumer_zone_id ? (int) $schedule->consumer_zone_id : null;
+
+                $ledgerQuery = ConsumerLedger::query()
+                    ->where(mr_col('schedule_id'), $scheduleId)
+                    ->whereIn(mr_col('trans'), ['BILLING', 'BILL']);
+
+                if ($consumerZoneId) {
+                    $ledgerQuery->where(mr_col('consumer_zone_id'), $consumerZoneId);
+                    $consumerZoneIds[$consumerZoneId] = true;
+                }
+
+                $deletedBillingLedgers += (int) $ledgerQuery->delete();
+
+                // Query-builder delete skips Penalty Eloquent deleting hook (RESTRICT on schedule_id).
+                Penalty::query()->where('schedule_id', $scheduleId)->delete();
+
+                $schedule->delete();
+                $deletedIds[] = $scheduleId;
+            }
+
+            foreach (array_keys($consumerZoneIds) as $consumerZoneId) {
+                $this->recalculateConsumerLedgerBalances((int) $consumerZoneId);
+            }
+        });
+
+        Log::info('Meter reading schedule(s) deleted', [
+            'schedule_ids' => $deletedIds,
+            'deleted_count' => count($deletedIds),
+            'deleted_billing_ledgers' => $deletedBillingLedgers,
+            'user' => optional(Auth::user())->name,
+        ]);
+
+        return [
+            'success' => true,
+            'deleted_count' => count($deletedIds),
+            'schedule_ids' => $deletedIds,
+        ];
+    }
+
+    /**
+     * Verify account_no matches the schedule's consumer_zone (hyphen/case tolerant).
+     */
+    protected function scheduleAccountMatches(MeterReadingSchedule $schedule, string $accountNo): bool
+    {
+        if (!$schedule->consumer_zone_id) {
+            return false;
+        }
+
+        $normalizedAccount = str_replace('-', '', $accountNo);
+        $upperAccount = strtoupper($accountNo);
+
+        return ConsumerZone::query()->where(mr_col('id'), $schedule->consumer_zone_id)
+            ->where(function ($q) use ($accountNo, $normalizedAccount, $upperAccount) {
+                $q->where(mr_col('account_no'), $accountNo)
+                    ->orWhereRaw("REPLACE(account_no, '-', '') = ?", [$normalizedAccount])
+                    ->orWhereRaw("UPPER(TRIM(account_no)) = ?", [$upperAccount]);
+            })
+            ->exists();
     }
 
     /**

@@ -358,6 +358,7 @@ Route::middleware(['auth', 'role:admin', 'log.activity'])->group(function () {
     Route::get('/download-reading', [MeterReadingController::class, 'downloadReadingPage'])->name('download-reading');
     Route::get('/download-reading/summary', [MeterReadingController::class, 'getAssignmentsSummary'])->name('download-reading.summary');
     Route::post('/download-reading/delete-schedule', [MeterReadingController::class, 'deleteSchedule'])->name('download-reading.delete-schedule');
+    Route::post('/download-reading/delete-schedules', [MeterReadingController::class, 'deleteSchedules'])->name('download-reading.delete-schedules');
     Route::put('/download-reading/update-schedule', [MeterReadingController::class, 'updateSchedule'])->name('download-reading.update-schedule');
     Route::put('/download-reading/update-schedules-batch', [MeterReadingController::class, 'updateSchedulesBatch'])->name('download-reading.update-schedules-batch');
 

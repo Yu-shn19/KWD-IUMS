@@ -11,10 +11,8 @@ use App\Models\DisconnectionOrder;
 use App\Models\DownloadedReading;
 use App\Models\LROLedger;
 use App\Models\MeterReadingSchedule;
-use App\Models\Penalty;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
-use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -62,28 +60,15 @@ class DownloadedReadingPaymentService
 
             $billPaymentAmount = $this->computeBillPaymentAmount($validated);
 
+            // Mark unpaid charges before ledger credit / schedule refresh.
+            // Only the receipt penalty amount may close penalty rows.
             if ($context->consumerId) {
-                $this->applyPaymentToUnpaidCharges(
+                MeterReadingScheduleArrearsSync::applyPaymentToUnpaidCharges(
                     $context->consumerId,
                     $billPaymentAmount,
                     $paidAt,
+                    round((float) ($validated['current_penalty'] ?? 0), 2),
                     isset($validated['pay_months']) ? (int) $validated['pay_months'] : null
-                );
-            }
-
-            $shouldMarkAsPaid = $this->shouldMarkReadingAsPaid(
-                $context,
-                $validated,
-                $context->outstandingBalance
-            );
-
-            if ($context->downloaded) {
-                $this->syncDownloadedReadingStatus(
-                    $context->downloaded,
-                    $shouldMarkAsPaid,
-                    $paidAt,
-                    $now,
-                    $context->consumerId
                 );
             }
 
@@ -106,15 +91,39 @@ class DownloadedReadingPaymentService
                 }
             }
 
-            // Disconnection only: cancel after ledger reflects payment so balance is accurate.
+            // After ledger credits, before marking reading/schedule paid — so this
+            // payment's schedule is still open (or force-included) for arrears/penalty sync.
+            $forceScheduleIds = array_values(array_filter([
+                (int) ($context->downloaded?->schedule_id ?? 0),
+                (int) ($context->downloaded?->schedule?->id ?? 0),
+            ]));
+
+            if ($context->consumerId) {
+                MeterReadingScheduleArrearsSync::refreshForConsumer(
+                    (int) $context->consumerId,
+                    $forceScheduleIds
+                );
+            }
+
+            $shouldMarkAsPaid = $this->shouldMarkReadingAsPaid(
+                $context,
+                $validated,
+                $context->outstandingBalance
+            );
+
+            if ($context->downloaded) {
+                $this->syncDownloadedReadingStatus(
+                    $context->downloaded,
+                    $shouldMarkAsPaid,
+                    $paidAt,
+                    $now,
+                    $context->consumerId
+                );
+            }
+
+            // Disconnection only: after ledger reflects payment so balance is accurate.
             // Partial payments keep the assignment and refresh total_outstanding.
             $this->cancelDisconnectionOrdersIfNeeded($context, $consumerPayment);
-
-            // Keep open meter reading schedule arrears aligned with ledger Current Balance
-            // so Read and Bill / Notice of Collection print the updated amount.
-            if ($context->consumerId) {
-                MeterReadingScheduleArrearsSync::refreshForConsumer((int) $context->consumerId);
-            }
 
             $result = [
                 'downloaded_id' => $context->downloaded?->id,
@@ -390,168 +399,6 @@ class DownloadedReadingPaymentService
         }
 
         return max(0, round(($validated['amount_due'] ?? 0) - $sundriesTotal, 2));
-    }
-
-    private function applyPaymentToUnpaidCharges(
-        int $consumerId,
-        float $billPaymentAmount,
-        Carbon $paidAt,
-        ?int $payMonths
-    ): void {
-        $remaining = $billPaymentAmount;
-        $maxBillingRowsToMark = ($payMonths >= 1 && $payMonths <= 3) ? $payMonths : PHP_INT_MAX;
-
-        $unpaidBillingRows = ConsumerLedger::query()->where(mr_col('consumer_zone_id'), $consumerId)
-            ->whereIn(mr_col('trans'), ['BILLING', 'BILL'])
-            ->where(mr_col('billamount'), '>', 0)
-            ->whereNull(mr_col('paid_at'))
-            ->with('schedule:id,bill_month,due_date')
-            ->orderBy(mr_col('date'), 'asc')
-            ->orderBy(mr_col('id'), 'asc')
-            ->get();
-
-        $currentYear = $this->resolveCurrentYearFromBillingRows($unpaidBillingRows);
-        $pyBilling = $this->filterBillingRowsByYear($unpaidBillingRows, $currentYear, false);
-        $cyBilling = $this->filterBillingRowsByYear($unpaidBillingRows, $currentYear, true);
-
-        $remaining = $this->markBillingRowsPaid($pyBilling, $paidAt, $remaining);
-        $remaining = $this->markPenaltyLedgerRowsPaid($consumerId, $paidAt, $remaining);
-        $remaining = $this->markPenaltyModelRowsPaid($consumerId, $paidAt, $remaining);
-        $this->markBillingRowsPaid($cyBilling, $paidAt, $remaining, $maxBillingRowsToMark);
-    }
-
-    /**
-     * @param  Collection<int, ConsumerLedger>  $rows
-     */
-    private function resolveCurrentYearFromBillingRows(Collection $rows): int
-    {
-        if ($rows->isEmpty()) {
-            return (int) Carbon::now()->format('Y');
-        }
-
-        return (int) $rows->max(function ($row) {
-            if ($row instanceof ConsumerLedger) {
-                $billMonth = $this->getBillMonthFromRow($row);
-
-                return $billMonth ? (int) $billMonth->format('Y') : (int) date('Y');
-            }
-
-            return (int) date('Y');
-        });
-    }
-
-    /**
-     * @param  Collection<int, ConsumerLedger>  $rows
-     * @return Collection<int, ConsumerLedger>
-     */
-    private function filterBillingRowsByYear(Collection $rows, int $currentYear, bool $currentYearOnly): Collection
-    {
-        return $rows->filter(function ($row) use ($currentYear, $currentYearOnly) {
-            if (!($row instanceof ConsumerLedger)) {
-                return false;
-            }
-            $rowYear = (int) (($this->getBillMonthFromRow($row)?->format('Y')) ?? $currentYear);
-
-            return $currentYearOnly ? $rowYear >= $currentYear : $rowYear < $currentYear;
-        });
-    }
-
-    /**
-     * @param  Collection<int, ConsumerLedger>  $billingRows
-     */
-    private function markBillingRowsPaid(
-        Collection $billingRows,
-        Carbon $paidAt,
-        float $remaining,
-        int $maxRows = PHP_INT_MAX
-    ): float {
-        $rowsMarked = 0;
-        foreach ($billingRows as $billingRow) {
-            if (!($billingRow instanceof ConsumerLedger)) {
-                continue;
-            }
-            if ($rowsMarked >= $maxRows) {
-                break;
-            }
-            $principal = (float) ($billingRow->billamount ?? 0);
-            $wmc = (float) ($billingRow->others ?? 0);
-            $totalCharge = $principal + $wmc;
-            if ($totalCharge <= 0) {
-                continue;
-            }
-            if ($remaining + 0.009 >= $totalCharge) {
-                $billingRow->paid_at = $paidAt;
-                $billingRow->save();
-                $remaining -= $totalCharge;
-                $rowsMarked++;
-            } else {
-                break;
-            }
-        }
-
-        return $remaining;
-    }
-
-    private function markPenaltyLedgerRowsPaid(int $consumerId, Carbon $paidAt, float $remaining): float
-    {
-        $unpaidPenaltyRows = ConsumerLedger::query()->where(mr_col('consumer_zone_id'), $consumerId)
-            ->where(mr_col('trans'), 'PENALTY')
-            ->where(function ($q) {
-                $q->where(mr_col('penalty'), '>', 0)->orWhere(mr_col('debit'), '>', 0);
-            })
-            ->whereNull(mr_col('paid_at'))
-            ->orderBy(mr_col('date'), 'asc')
-            ->orderBy(mr_col('id'), 'asc')
-            ->get();
-
-        foreach ($unpaidPenaltyRows as $penaltyRow) {
-            if (!($penaltyRow instanceof ConsumerLedger)) {
-                continue;
-            }
-            $amt = (float) ($penaltyRow->penalty ?? 0);
-            if ($amt <= 0) {
-                $amt = (float) ($penaltyRow->debit ?? 0);
-            }
-            if ($amt <= 0) {
-                continue;
-            }
-            if ($remaining + 0.009 >= $amt) {
-                $penaltyRow->paid_at = $paidAt;
-                $penaltyRow->save();
-                $remaining -= $amt;
-            } else {
-                break;
-            }
-        }
-
-        return $remaining;
-    }
-
-    private function markPenaltyModelRowsPaid(int $consumerId, Carbon $paidAt, float $remaining): float
-    {
-        $unpaidPenaltyModels = Penalty::query()->where(mr_col('consumer_zone_id'), $consumerId)
-            ->whereNull(mr_col('paid_at'))
-            ->orderBy(mr_col('date'), 'asc')
-            ->orderBy(mr_col('id'), 'asc')
-            ->get();
-
-        foreach ($unpaidPenaltyModels as $p) {
-            if (!($p instanceof Penalty)) {
-                continue;
-            }
-            $amt = (float) ($p->penalty_amount ?? 0);
-            if ($amt <= 0) {
-                continue;
-            }
-            if ($remaining + 0.009 >= $amt) {
-                Penalty::query()->where(mr_col('id'), $p->id)->update(['paid_at' => $paidAt]);
-                $remaining -= $amt;
-            } else {
-                break;
-            }
-        }
-
-        return $remaining;
     }
 
     /**
@@ -1164,21 +1011,6 @@ class DownloadedReadingPaymentService
         $normalized = str_replace('-', '', $accountNumber);
 
         return ConsumerZone::whereRaw("REPLACE(account_no, '-', '') = ?", [$normalized])->first();
-    }
-
-    private function getBillMonthFromRow(ConsumerLedger $row): ?Carbon
-    {
-        if ($row->schedule && $row->schedule->bill_month) {
-            return Carbon::parse($row->schedule->bill_month);
-        }
-        if (!empty($row->due_date)) {
-            return Carbon::parse($row->due_date);
-        }
-        if (!empty($row->date)) {
-            return Carbon::parse($row->date);
-        }
-
-        return null;
     }
 
     private function getFormattedUserName(): string
