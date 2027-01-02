@@ -1077,16 +1077,94 @@ class MeterReadingController extends Controller
             'account_no' => 'required|string',
         ]);
 
-        $scheduleId = (int) $validated['schedule_id'];
-        $accountNo = trim((string) $validated['account_no']);
+        $result = $this->deleteOneReadingSchedule(
+            (int) $validated['schedule_id'],
+            trim((string) $validated['account_no'])
+        );
 
+        return response()->json([
+            'success' => $result['success'],
+            'message' => $result['message'],
+            'schedule_id' => $result['schedule_id'],
+        ], $result['status']);
+    }
+
+    /**
+     * Delete several View Routes schedules with the same steps as a single delete.
+     */
+    public function deleteSchedules(Request $request)
+    {
+        $validated = $request->validate([
+            'items' => 'required|array|min:1|max:2000',
+            'items.*.schedule_id' => 'required|integer',
+            'items.*.account_no' => 'required|string',
+        ]);
+
+        $deletedIds = [];
+        $failed = [];
+
+        foreach ($validated['items'] as $item) {
+            $scheduleId = (int) $item['schedule_id'];
+            $accountNo = trim((string) $item['account_no']);
+            $result = $this->deleteOneReadingSchedule($scheduleId, $accountNo);
+
+            if ($result['success']) {
+                $deletedIds[] = $scheduleId;
+                continue;
+            }
+
+            $failed[] = [
+                'schedule_id' => $scheduleId,
+                'account_no' => $accountNo,
+                'message' => $result['message'],
+            ];
+        }
+
+        $deletedCount = count($deletedIds);
+        $failedCount = count($failed);
+
+        if ($deletedCount === 0) {
+            return response()->json([
+                'success' => false,
+                'message' => $failedCount === 1
+                    ? ($failed[0]['message'] ?? 'Failed to delete schedule.')
+                    : 'Failed to delete the selected schedules.',
+                'deleted_ids' => [],
+                'failed' => $failed,
+            ], 422);
+        }
+
+        $message = $deletedCount === 1
+            ? 'Schedule deleted successfully.'
+            : $deletedCount . ' schedules deleted successfully.';
+        if ($failedCount > 0) {
+            $message .= ' ' . $failedCount . ' could not be deleted.';
+        }
+
+        return response()->json([
+            'success' => true,
+            'message' => $message,
+            'deleted_ids' => $deletedIds,
+            'failed' => $failed,
+        ]);
+    }
+
+    /**
+     * Same delete used by the single-row and bulk View Routes actions.
+     *
+     * @return array{success: bool, message: string, schedule_id: int, status: int}
+     */
+    private function deleteOneReadingSchedule(int $scheduleId, string $accountNo): array
+    {
         try {
             $schedule = MeterReadingSchedule::with('consumerZone')->find($scheduleId);
             if (!$schedule) {
-                return response()->json([
+                return [
                     'success' => false,
                     'message' => 'Meter reading schedule not found.',
-                ], 404);
+                    'schedule_id' => $scheduleId,
+                    'status' => 404,
+                ];
             }
 
             $normalizedAccount = str_replace('-', '', $accountNo);
@@ -1102,10 +1180,12 @@ class MeterReadingController extends Controller
                     ->exists();
 
             if (!$consumerMatches) {
-                return response()->json([
+                return [
                     'success' => false,
                     'message' => 'Account number does not match the schedule.',
-                ], 422);
+                    'schedule_id' => $scheduleId,
+                    'status' => 422,
+                ];
             }
 
             $consumerZoneId = $schedule->consumer_zone_id ? (int) $schedule->consumer_zone_id : null;
@@ -1126,7 +1206,7 @@ class MeterReadingController extends Controller
 
                 $deletedBillingLedgers = $ledgerQuery->delete();
 
-                // 2. Query-builder delete ? skips Penalty Eloquent deleting hook (RESTRICT on schedule_id).
+                // 2. Query-builder delete skips Penalty Eloquent deleting hook (RESTRICT on schedule_id).
                 Penalty::query()->where('schedule_id', $scheduleId)->delete();
 
                 // 3. Schedule delete cascades downloaded_readings; leftover ledger FKs are nulled.
@@ -1149,11 +1229,12 @@ class MeterReadingController extends Controller
                 'user' => optional(Auth::user())->name,
             ]);
 
-            return response()->json([
+            return [
                 'success' => true,
                 'message' => 'Schedule deleted successfully.',
                 'schedule_id' => $scheduleId,
-            ]);
+                'status' => 200,
+            ];
         } catch (Throwable $e) {
             Log::error('deleteSchedule failed: ' . $e->getMessage(), [
                 'schedule_id' => $scheduleId,
@@ -1161,10 +1242,12 @@ class MeterReadingController extends Controller
                 'trace' => $e->getTraceAsString(),
             ]);
 
-            return response()->json([
+            return [
                 'success' => false,
                 'message' => 'Failed to delete schedule.',
-            ], 500);
+                'schedule_id' => $scheduleId,
+                'status' => 500,
+            ];
         }
     }
 
