@@ -240,6 +240,9 @@
                     </div>
                 </div>
                 <div class="modal-footer">
+                    <button type="button" class="btn btn-danger" id="deleteSelectedRoutesBtn" disabled>
+                        <i class="fas fa-trash-alt mr-1"></i>Delete Selected
+                    </button>
                     <button type="button" class="btn btn-primary" id="editAllScheduleDatesBtn">
                         <i class="fas fa-calendar-alt mr-1"></i>Edit All Dates
                     </button>
@@ -621,6 +624,7 @@
                     <p class="mt-3">Loading routes...</p>
                 </div>
             `;
+            updateDeleteSelectedButtons();
 
             document.getElementById('routeSearchAccount').value = '';
             document.getElementById('routeSearchName').value = '';
@@ -668,6 +672,7 @@
                                 <p class="mt-3 text-muted">No routes found for this bill month</p>
                             </div>
                         `;
+                        updateDeleteSelectedButtons();
                     }
                 })
                 .catch(error => {
@@ -722,10 +727,19 @@
             });
 
             let html = `
+                <div class="d-flex justify-content-between align-items-center mb-2">
+                    <span class="small text-muted" id="selectedRoutesCount">0 selected</span>
+                    <button type="button" class="btn btn-sm btn-outline-danger" id="deleteSelectedRoutesInlineBtn" disabled>
+                        <i class="fas fa-trash-alt mr-1"></i>Delete Selected
+                    </button>
+                </div>
                 <div class="table-responsive">
                     <table class="table table-sm table-bordered table-hover mb-0" style="font-size: 12px;">
                         <thead class="thead-light sticky-top">
                             <tr>
+                                <th class="text-center" style="min-width: 36px;">
+                                    <input type="checkbox" id="selectAllRoutes" title="Select all" aria-label="Select all schedules">
+                                </th>
                                 <th style="min-width: 30px;">#</th>
                                 <th style="min-width: 80px;">Account</th>
                                 <th style="min-width: 130px;">Name</th>
@@ -754,6 +768,13 @@
                                   
                 html += `
                     <tr>
+                        <td class="text-center" style="font-size: 11px;">
+                            <input type="checkbox" class="route-select-checkbox"
+                                data-schedule-id="${route.id || ''}"
+                                data-account-no="${escapeAttr(route.account_number || '')}"
+                                data-account-name="${escapeAttr(route.account_name || '')}"
+                                aria-label="Select schedule">
+                        </td>
                         <td style="font-size: 11px;">${index + 1}</td>
                         <td style="font-size: 11px;">${route.account_number || '-'}</td>
                         <td style="font-size: 11px;">${route.account_name || '-'}</td>
@@ -805,6 +826,8 @@
 
             document.getElementById('routesContent').innerHTML = html;
 
+            bindRouteSelectionControls();
+
             document.querySelectorAll('#routesContent .delete-schedule-btn').forEach(function(btn) {
                 btn.addEventListener('click', function() {
                     requestPinThenDelete(this);
@@ -850,8 +873,60 @@
 
         var pendingPrevReadScheduleId = null;
         var pendingDeleteSchedule = null;
+        var pendingBulkDelete = null;
         var pendingEditSchedule = null;
         var pinModalMode = 'prev-read';
+
+        function selectedRouteCheckboxes() {
+            return Array.prototype.slice.call(document.querySelectorAll('#routesContent .route-select-checkbox:checked'));
+        }
+
+        function updateDeleteSelectedButtons() {
+            var count = selectedRouteCheckboxes().length;
+            var boxes = document.querySelectorAll('#routesContent .route-select-checkbox');
+            var selectAll = document.getElementById('selectAllRoutes');
+            var countEl = document.getElementById('selectedRoutesCount');
+            var footerBtn = document.getElementById('deleteSelectedRoutesBtn');
+            var inlineBtn = document.getElementById('deleteSelectedRoutesInlineBtn');
+
+            if (countEl) {
+                countEl.textContent = count + ' selected';
+            }
+            if (footerBtn) {
+                footerBtn.disabled = count === 0;
+            }
+            if (inlineBtn) {
+                inlineBtn.disabled = count === 0;
+            }
+            if (selectAll) {
+                selectAll.checked = boxes.length > 0 && count === boxes.length;
+                selectAll.indeterminate = count > 0 && count < boxes.length;
+            }
+        }
+
+        function bindRouteSelectionControls() {
+            var selectAll = document.getElementById('selectAllRoutes');
+            if (selectAll) {
+                selectAll.addEventListener('change', function() {
+                    var checked = this.checked;
+                    document.querySelectorAll('#routesContent .route-select-checkbox').forEach(function(box) {
+                        box.checked = checked;
+                    });
+                    updateDeleteSelectedButtons();
+                });
+            }
+
+            document.querySelectorAll('#routesContent .route-select-checkbox').forEach(function(box) {
+                box.addEventListener('change', updateDeleteSelectedButtons);
+            });
+
+            var inlineBtn = document.getElementById('deleteSelectedRoutesInlineBtn');
+            if (inlineBtn) {
+                inlineBtn.addEventListener('click', requestPinThenDeleteSelected);
+            }
+
+            updateDeleteSelectedButtons();
+        }
 
         function isoDate(value) {
             if (!value) return '';
@@ -945,6 +1020,7 @@
             pinModalMode = 'edit-schedule';
             pendingPrevReadScheduleId = null;
             pendingDeleteSchedule = null;
+            pendingBulkDelete = null;
             pendingEditSchedule = route;
             setPinModalCopy('edit-schedule');
             showPinModal();
@@ -959,6 +1035,7 @@
             pinModalMode = 'edit-batch';
             pendingPrevReadScheduleId = null;
             pendingDeleteSchedule = null;
+            pendingBulkDelete = null;
             pendingEditSchedule = null;
             setPinModalCopy('edit-batch');
             showPinModal();
@@ -992,6 +1069,9 @@
             if (mode === 'delete') {
                 if (titleEl) titleEl.innerHTML = '<i class="fas fa-lock mr-2"></i>Enter PIN to Delete';
                 if (helpEl) helpEl.textContent = 'Enter the 4-digit PIN to delete this schedule.';
+            } else if (mode === 'delete-bulk') {
+                if (titleEl) titleEl.innerHTML = '<i class="fas fa-lock mr-2"></i>Enter PIN to Delete';
+                if (helpEl) helpEl.textContent = 'Enter the 4-digit PIN to delete the selected schedules.';
             } else if (mode === 'edit-schedule') {
                 if (titleEl) titleEl.innerHTML = '<i class="fas fa-lock mr-2"></i>Enter PIN to Edit Schedule';
                 if (helpEl) helpEl.textContent = 'Enter the edit PIN to update this reading schedule.';
@@ -1016,6 +1096,7 @@
         function requestPinThenEdit(input) {
             pinModalMode = 'prev-read';
             pendingDeleteSchedule = null;
+            pendingBulkDelete = null;
             pendingEditSchedule = null;
             pendingPrevReadScheduleId = input.dataset.scheduleId || null;
             setPinModalCopy('prev-read');
@@ -1025,6 +1106,7 @@
         function requestPinThenDelete(btn) {
             pinModalMode = 'delete';
             pendingPrevReadScheduleId = null;
+            pendingBulkDelete = null;
             pendingEditSchedule = null;
             pendingDeleteSchedule = {
                 schedule_id: parseInt(btn.getAttribute('data-schedule-id'), 10),
@@ -1043,6 +1125,36 @@
                 return;
             }
             setPinModalCopy('delete');
+            showPinModal();
+        }
+
+        function requestPinThenDeleteSelected() {
+            var selected = selectedRouteCheckboxes().map(function(box) {
+                return {
+                    schedule_id: parseInt(box.getAttribute('data-schedule-id'), 10),
+                    account_no: box.getAttribute('data-account-no') || '',
+                    account_name: box.getAttribute('data-account-name') || ''
+                };
+            }).filter(function(item) {
+                return item.schedule_id && item.account_no;
+            });
+
+            if (!selected.length) {
+                Swal.fire({
+                    icon: 'warning',
+                    title: 'No schedules selected',
+                    text: 'Select one or more schedules to delete.',
+                    confirmButtonColor: '#f0ad4e'
+                });
+                return;
+            }
+
+            pinModalMode = 'delete-bulk';
+            pendingPrevReadScheduleId = null;
+            pendingDeleteSchedule = null;
+            pendingEditSchedule = null;
+            pendingBulkDelete = selected;
+            setPinModalCopy('delete-bulk');
             showPinModal();
         }
 
@@ -1112,6 +1224,96 @@
             });
         }
 
+        function confirmAndDeleteSelectedSchedules(items) {
+            var count = items.length;
+            Swal.fire({
+                title: count === 1 ? 'Delete schedule?' : 'Delete selected schedules?',
+                text: count === 1
+                    ? 'Remove the schedule for ' + items[0].account_no + ' (' + items[0].account_name + ')?'
+                    : 'Remove ' + count + ' selected schedules? Each one is deleted the same way as a single schedule.',
+                icon: 'warning',
+                showCancelButton: true,
+                confirmButtonText: 'Yes, delete',
+                confirmButtonColor: '#d33',
+                cancelButtonColor: '#6c757d'
+            }).then(function(result) {
+                if (!result.isConfirmed) return;
+
+                fetch('{{ route("download-reading.delete-schedules") }}', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Accept': 'application/json',
+                        'X-Requested-With': 'XMLHttpRequest',
+                        'X-CSRF-TOKEN': csrfToken
+                    },
+                    body: JSON.stringify({
+                        items: items.map(function(item) {
+                            return {
+                                schedule_id: item.schedule_id,
+                                account_no: item.account_no
+                            };
+                        })
+                    })
+                })
+                .then(function(r) {
+                    return r.json().then(function(data) {
+                        return { ok: r.ok, data: data };
+                    }).catch(function() {
+                        return { ok: false, data: null };
+                    });
+                })
+                .then(function(result) {
+                    var deletedIds = (result.data && Array.isArray(result.data.deleted_ids))
+                        ? result.data.deleted_ids.map(function(id) { return parseInt(id, 10); })
+                        : [];
+
+                    if (deletedIds.length) {
+                        currentModalRoutes = currentModalRoutes.filter(function(route) {
+                            return deletedIds.indexOf(parseInt(route.id, 10)) === -1;
+                        });
+                        populateRouteZoneFilter(currentModalRoutes);
+                        if (currentModalRoutes.length) {
+                            applyRouteSearch();
+                        } else {
+                            document.getElementById('routesContent').innerHTML = `
+                                <div class="text-center py-5">
+                                    <i class="fas fa-inbox fa-3x text-muted"></i>
+                                    <p class="mt-3 text-muted">No routes found for this bill month</p>
+                                </div>
+                            `;
+                            updateDeleteSelectedButtons();
+                        }
+                        updateStatusBadges();
+                    }
+
+                    if (result.data && result.data.success) {
+                        Swal.fire({
+                            icon: (result.data.failed && result.data.failed.length) ? 'warning' : 'success',
+                            title: (result.data.failed && result.data.failed.length) ? 'Partly deleted' : 'Success',
+                            text: result.data.message || 'Schedules deleted successfully.',
+                            confirmButtonColor: '#3085d6'
+                        });
+                    } else {
+                        Swal.fire({
+                            icon: 'error',
+                            title: 'Error',
+                            text: (result.data && result.data.message) || 'Failed to delete the selected schedules.',
+                            confirmButtonColor: '#d33'
+                        });
+                    }
+                })
+                .catch(function() {
+                    Swal.fire({
+                        icon: 'error',
+                        title: 'Error',
+                        text: 'Failed to delete the selected schedules.',
+                        confirmButtonColor: '#d33'
+                    });
+                });
+            });
+        }
+
         function unlockPrevReadInput(scheduleId) {
             var input = document.querySelector('#routesContent .prev-read-input[data-schedule-id="' + scheduleId + '"]');
             if (!input) return;
@@ -1154,6 +1356,12 @@
                         pinModalMode = 'prev-read';
                         $('#prevReadPinModal').modal('hide');
                         confirmAndDeleteSchedule(pending);
+                    } else if (pinModalMode === 'delete-bulk' && pendingBulkDelete && pendingBulkDelete.length) {
+                        var bulkPending = pendingBulkDelete;
+                        pendingBulkDelete = null;
+                        pinModalMode = 'prev-read';
+                        $('#prevReadPinModal').modal('hide');
+                        confirmAndDeleteSelectedSchedules(bulkPending);
                     } else if (pinModalMode === 'edit-schedule' && pendingEditSchedule) {
                         var routeToEdit = pendingEditSchedule;
                         pendingEditSchedule = null;
@@ -1194,6 +1402,7 @@
         $('#prevReadPinModal').on('hidden.bs.modal', function() {
             pendingPrevReadScheduleId = null;
             pendingDeleteSchedule = null;
+            pendingBulkDelete = null;
             pendingEditSchedule = null;
             pinModalMode = 'prev-read';
             setPinModalCopy('prev-read');
@@ -1312,6 +1521,10 @@
 
         document.getElementById('editAllScheduleDatesBtn').addEventListener('click', function() {
             requestPinThenEditBatch();
+        });
+
+        document.getElementById('deleteSelectedRoutesBtn').addEventListener('click', function() {
+            requestPinThenDeleteSelected();
         });
 
         $('#editScheduleModal, #editBatchDatesModal').on('shown.bs.modal', function() {
